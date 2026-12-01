@@ -710,7 +710,8 @@ class DeviceService:
         if not isinstance(continuous, dict) or continuous.get("allow_unverified_controller_version") is not True:
             return False
         version = self._reported_protect_version()
-        return version is not None and version not in CONTINUOUS_CAPTION_VERSIONS and version in UNVERIFIED_OVERRIDE_VERSIONS
+        return (version in UNVERIFIED_OVERRIDE_VERSIONS and version not in CONTINUOUS_CAPTION_VERSIONS
+                and version == self.config.get("controller", {}).get("protect_version"))
 
     def _continuous_controller_verified(self) -> bool:
         """The controller itself reported an evidenced version or an active override version."""

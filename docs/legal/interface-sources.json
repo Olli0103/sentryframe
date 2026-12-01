@@ -310,7 +310,7 @@
       "inventory_key": "inventory:/api/adopt",
       "fact": "inventory: /api/adopt",
       "code_locations": [
-        "src/aikey/device.py:891",
+        "src/aikey/device.py:892",
         "src/aikey/lab.py:201",
         "src/aikey/lab.py:205"
       ],
@@ -325,8 +325,8 @@
       "inventory_key": "inventory:/api/info",
       "fact": "inventory: /api/info",
       "code_locations": [
-        "src/aikey/device.py:889",
         "src/aikey/device.py:890",
+        "src/aikey/device.py:891",
         "src/aikey/host_discovery.py:139"
       ],
       "source_class": "protect_own_installation",
@@ -360,7 +360,7 @@
         "src/aikey/deep_mode.py:298",
         "src/aikey/deep_mode.py:40",
         "src/aikey/deep_mode.py:7",
-        "src/aikey/device.py:1428",
+        "src/aikey/device.py:1429",
         "src/aikey/lab.py:173",
         "src/aikey/lab.py:174",
         "src/aikey/lab.py:219",
@@ -400,8 +400,8 @@
       "code_locations": [
         "src/aikey/config.py:282",
         "src/aikey/config.py:74",
-        "src/aikey/device.py:882",
-        "src/aikey/device.py:992",
+        "src/aikey/device.py:883",
+        "src/aikey/device.py:993",
         "src/aikey/search.py:489",
         "src/aikey/worker.py:685"
       ],
@@ -470,7 +470,7 @@
         "src/aikey/config.py:305",
         "src/aikey/config.py:77",
         "src/aikey/device.py:492",
-        "src/aikey/device.py:925",
+        "src/aikey/device.py:926",
         "src/aikey/device_workflow.py:507",
         "src/aikey/state_snapshot.py:351"
       ],
@@ -578,9 +578,9 @@
       "code_locations": [
         "src/aikey/config.py:282",
         "src/aikey/config.py:74",
-        "src/aikey/device.py:1508",
-        "src/aikey/device.py:882",
-        "src/aikey/device.py:991",
+        "src/aikey/device.py:1509",
+        "src/aikey/device.py:883",
+        "src/aikey/device.py:992",
         "src/aikey/search.py:489",
         "src/aikey/worker.py:685"
       ],
@@ -695,10 +695,10 @@
         "src/aikey/config.py:293",
         "src/aikey/config.py:294",
         "src/aikey/config.py:295",
-        "src/aikey/device.py:1049",
         "src/aikey/device.py:1050",
-        "src/aikey/device.py:1060",
-        "src/aikey/device.py:1066",
+        "src/aikey/device.py:1051",
+        "src/aikey/device.py:1061",
+        "src/aikey/device.py:1067",
         "src/aikey/first_run_site.py:154",
         "src/aikey/lab.py:116",
         "src/aikey/lab.py:93",
@@ -716,8 +716,8 @@
       "inventory_key": "inventory:x-adopted",
       "fact": "inventory: x-adopted",
       "code_locations": [
-        "src/aikey/device.py:1065",
-        "src/aikey/device.py:994"
+        "src/aikey/device.py:1066",
+        "src/aikey/device.py:995"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -731,7 +731,7 @@
       "inventory_key": "inventory:x-ident",
       "fact": "inventory: x-ident",
       "code_locations": [
-        "src/aikey/device.py:991",
+        "src/aikey/device.py:992",
         "src/aikey/lab.py:114",
         "src/aikey/lab.py:146",
         "src/aikey/lab.py:155",
@@ -753,7 +753,7 @@
       "inventory_key": "inventory:x-mode",
       "fact": "inventory: x-mode",
       "code_locations": [
-        "src/aikey/device.py:993"
+        "src/aikey/device.py:994"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -1471,7 +1471,7 @@
       "fact": "wire_atom: RequestAI",
       "code_locations": [
         "src/aikey/caption_preflight.py:167",
-        "src/aikey/device.py:1381",
+        "src/aikey/device.py:1382",
         "src/aikey/device.py:532",
         "src/aikey/device.py:620",
         "src/aikey/lab.py:223",
@@ -1610,8 +1610,8 @@
       "inventory_key": "wire_atom:changeAiInferAgentSettings",
       "fact": "wire_atom: changeAiInferAgentSettings",
       "code_locations": [
-        "src/aikey/device.py:1513",
-        "src/aikey/device.py:1538",
+        "src/aikey/device.py:1514",
+        "src/aikey/device.py:1539",
         "src/aikey/device.py:533",
         "src/aikey/device.py:620"
       ],
@@ -1624,7 +1624,7 @@
       "inventory_key": "wire_atom:changeDescribePrompts",
       "fact": "wire_atom: changeDescribePrompts",
       "code_locations": [
-        "src/aikey/device.py:1523",
+        "src/aikey/device.py:1524",
         "src/aikey/device.py:534",
         "src/aikey/device.py:620"
       ],
@@ -1637,8 +1637,8 @@
       "inventory_key": "wire_atom:changeUserPassword",
       "fact": "wire_atom: changeUserPassword",
       "code_locations": [
-        "src/aikey/device.py:1570",
         "src/aikey/device.py:1571",
+        "src/aikey/device.py:1572",
         "src/aikey/device.py:532",
         "src/aikey/device.py:620"
       ],
@@ -1702,7 +1702,7 @@
       "inventory_key": "wire_atom:diskInfo",
       "fact": "wire_atom: diskInfo",
       "code_locations": [
-        "src/aikey/device.py:1505",
+        "src/aikey/device.py:1506",
         "src/aikey/device.py:332",
         "src/aikey/device.py:620"
       ],
@@ -1715,7 +1715,7 @@
       "inventory_key": "wire_atom:getInfo",
       "fact": "wire_atom: getInfo",
       "code_locations": [
-        "src/aikey/device.py:1364",
+        "src/aikey/device.py:1365",
         "src/aikey/device.py:531",
         "src/aikey/device.py:620",
         "src/aikey/lab.py:210"
@@ -1729,7 +1729,7 @@
       "inventory_key": "wire_atom:getTaskQueueInfo",
       "fact": "wire_atom: getTaskQueueInfo",
       "code_locations": [
-        "src/aikey/device.py:1366",
+        "src/aikey/device.py:1367",
         "src/aikey/device.py:531",
         "src/aikey/device.py:620"
       ],
@@ -1897,13 +1897,13 @@
       "fact": "wire_atom: recognizeKeyFrames",
       "code_locations": [
         "src/aikey/caption_preflight.py:168",
-        "src/aikey/device.py:1196",
-        "src/aikey/device.py:1447",
-        "src/aikey/device.py:1451",
+        "src/aikey/device.py:1197",
+        "src/aikey/device.py:1448",
+        "src/aikey/device.py:1452",
         "src/aikey/device.py:532",
         "src/aikey/device.py:602",
         "src/aikey/device.py:621",
-        "src/aikey/device.py:855",
+        "src/aikey/device.py:856",
         "src/aikey/worker.py:1018",
         "src/aikey/worker.py:1024",
         "src/aikey/worker.py:1040",
@@ -1930,8 +1930,8 @@
       "inventory_key": "wire_atom:setConsoleInfo",
       "fact": "wire_atom: setConsoleInfo",
       "code_locations": [
-        "src/aikey/device.py:1570",
-        "src/aikey/device.py:1574",
+        "src/aikey/device.py:1571",
+        "src/aikey/device.py:1575",
         "src/aikey/device.py:531",
         "src/aikey/device.py:620"
       ],
@@ -1944,8 +1944,8 @@
       "inventory_key": "wire_atom:setInfo",
       "fact": "wire_atom: setInfo",
       "code_locations": [
-        "src/aikey/device.py:1570",
-        "src/aikey/device.py:1587",
+        "src/aikey/device.py:1571",
+        "src/aikey/device.py:1588",
         "src/aikey/device.py:531",
         "src/aikey/device.py:620"
       ],
@@ -1964,7 +1964,7 @@
       "fact": "wire_atom: speechToText",
       "code_locations": [
         "src/aikey/caption_preflight.py:24",
-        "src/aikey/device.py:1426",
+        "src/aikey/device.py:1427",
         "src/aikey/device.py:532",
         "src/aikey/device.py:622",
         "src/aikey/worker.py:1014",
@@ -2084,7 +2084,7 @@
       "inventory_key": "wire_atom:timeSync",
       "fact": "wire_atom: timeSync",
       "code_locations": [
-        "src/aikey/device.py:1075",
+        "src/aikey/device.py:1076",
         "src/aikey/device.py:58",
         "src/aikey/lab.py:105"
       ],
@@ -2194,7 +2194,7 @@
       "inventory_key": "wire_atom:updateLcmSettings",
       "fact": "wire_atom: updateLcmSettings",
       "code_locations": [
-        "src/aikey/device.py:1554",
+        "src/aikey/device.py:1555",
         "src/aikey/device.py:332",
         "src/aikey/device.py:620"
       ],
@@ -2207,8 +2207,8 @@
       "inventory_key": "wire_atom:updateTimezone",
       "fact": "wire_atom: updateTimezone",
       "code_locations": [
-        "src/aikey/device.py:1570",
-        "src/aikey/device.py:1591",
+        "src/aikey/device.py:1571",
+        "src/aikey/device.py:1592",
         "src/aikey/device.py:531",
         "src/aikey/device.py:620"
       ],
@@ -2238,8 +2238,8 @@
       "inventory_key": "wire_atom:x-adopted",
       "fact": "wire_atom: x-adopted",
       "code_locations": [
-        "src/aikey/device.py:1065",
-        "src/aikey/device.py:994"
+        "src/aikey/device.py:1066",
+        "src/aikey/device.py:995"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -2253,7 +2253,7 @@
       "inventory_key": "wire_atom:x-ident",
       "fact": "wire_atom: x-ident",
       "code_locations": [
-        "src/aikey/device.py:991"
+        "src/aikey/device.py:992"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -2267,7 +2267,7 @@
       "inventory_key": "wire_atom:x-ip",
       "fact": "wire_atom: x-ip",
       "code_locations": [
-        "src/aikey/device.py:992"
+        "src/aikey/device.py:993"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -2281,7 +2281,7 @@
       "inventory_key": "wire_atom:x-mode",
       "fact": "wire_atom: x-mode",
       "code_locations": [
-        "src/aikey/device.py:993"
+        "src/aikey/device.py:994"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -2295,7 +2295,7 @@
       "inventory_key": "wire_atom:x-sysid",
       "fact": "wire_atom: x-sysid",
       "code_locations": [
-        "src/aikey/device.py:992"
+        "src/aikey/device.py:993"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -2309,9 +2309,9 @@
       "inventory_key": "wire_atom:x-token",
       "fact": "wire_atom: x-token",
       "code_locations": [
-        "src/aikey/device.py:1065",
-        "src/aikey/device.py:1071",
-        "src/aikey/device.py:997"
+        "src/aikey/device.py:1066",
+        "src/aikey/device.py:1072",
+        "src/aikey/device.py:998"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/interface-installed-backend-20261112.md#findings",
@@ -2327,7 +2327,7 @@
       "inventory_key": "wire_atom:x-type",
       "fact": "wire_atom: x-type",
       "code_locations": [
-        "src/aikey/device.py:991"
+        "src/aikey/device.py:992"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -2341,7 +2341,7 @@
       "inventory_key": "wire_atom:x-version",
       "fact": "wire_atom: x-version",
       "code_locations": [
-        "src/aikey/device.py:993"
+        "src/aikey/device.py:994"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -2355,7 +2355,7 @@
       "inventory_key": "wire_field:action",
       "fact": "wire_field: action",
       "code_locations": [
-        "src/aikey/device.py:1178",
+        "src/aikey/device.py:1179",
         "src/aikey/protocol.py:203"
       ],
       "source_class": "live_trial",
@@ -2370,8 +2370,8 @@
       "inventory_key": "wire_field:aiMode",
       "fact": "wire_field: aiMode",
       "code_locations": [
-        "src/aikey/device.py:842",
-        "src/aikey/device.py:880"
+        "src/aikey/device.py:843",
+        "src/aikey/device.py:881"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/live-protect-7.3.70.md#L40",
@@ -2382,9 +2382,9 @@
       "inventory_key": "wire_field:camera",
       "fact": "wire_field: camera",
       "code_locations": [
-        "src/aikey/device.py:1430",
-        "src/aikey/device.py:1455",
-        "src/aikey/device.py:1472",
+        "src/aikey/device.py:1431",
+        "src/aikey/device.py:1456",
+        "src/aikey/device.py:1473",
         "src/aikey/device.py:273"
       ],
       "source_class": "live_trial",
@@ -2438,7 +2438,7 @@
       "inventory_key": "wire_field:controller",
       "fact": "wire_field: controller",
       "code_locations": [
-        "src/aikey/device.py:1575"
+        "src/aikey/device.py:1576"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-observations-20261111.md#new-scoped-evidence",
@@ -2467,7 +2467,7 @@
       "inventory_key": "wire_field:describeConfigHash",
       "fact": "wire_field: describeConfigHash",
       "code_locations": [
-        "src/aikey/device.py:881"
+        "src/aikey/device.py:882"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/live-protect-7.3.70.md#L40",
@@ -2520,9 +2520,9 @@
       "inventory_key": "wire_field:enabled",
       "fact": "wire_field: enabled",
       "code_locations": [
-        "src/aikey/device.py:841",
-        "src/aikey/device.py:866",
-        "src/aikey/device.py:875"
+        "src/aikey/device.py:842",
+        "src/aikey/device.py:867",
+        "src/aikey/device.py:876"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/interface-installed-ui-20261111.md#findings",
@@ -2536,7 +2536,7 @@
       "inventory_key": "wire_field:end",
       "fact": "wire_field: end",
       "code_locations": [
-        "src/aikey/device.py:1256",
+        "src/aikey/device.py:1257",
         "src/aikey/device.py:285"
       ],
       "source_class": "live_trial",
@@ -2554,7 +2554,7 @@
       "inventory_key": "wire_field:error",
       "fact": "wire_field: error",
       "code_locations": [
-        "src/aikey/device.py:1147",
+        "src/aikey/device.py:1148",
         "src/aikey/protocol.py:267"
       ],
       "source_class": "live_trial",
@@ -2569,7 +2569,7 @@
       "inventory_key": "wire_field:errorCode",
       "fact": "wire_field: errorCode",
       "code_locations": [
-        "src/aikey/device.py:1146",
+        "src/aikey/device.py:1147",
         "src/aikey/protocol.py:267"
       ],
       "source_class": "live_trial",
@@ -2627,7 +2627,7 @@
       "inventory_key": "wire_field:featureFlags",
       "fact": "wire_field: featureFlags",
       "code_locations": [
-        "src/aikey/device.py:885"
+        "src/aikey/device.py:886"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/interface-installed-ui-20261111.md#findings",
@@ -2694,8 +2694,8 @@
       "inventory_key": "wire_field:hosts",
       "fact": "wire_field: hosts",
       "code_locations": [
-        "src/aikey/device.py:915",
-        "src/aikey/device.py:933"
+        "src/aikey/device.py:916",
+        "src/aikey/device.py:934"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/interface-installed-backend-20261112.md#findings",
@@ -2711,8 +2711,8 @@
       "inventory_key": "wire_field:id",
       "fact": "wire_field: id",
       "code_locations": [
-        "src/aikey/device.py:1145",
-        "src/aikey/device.py:1177",
+        "src/aikey/device.py:1146",
+        "src/aikey/device.py:1178",
         "src/aikey/protocol.py:201",
         "src/aikey/protocol.py:266"
       ],
@@ -2832,7 +2832,7 @@
       "inventory_key": "wire_field:keyMoments",
       "fact": "wire_field: keyMoments",
       "code_locations": [
-        "src/aikey/device.py:1323",
+        "src/aikey/device.py:1324",
         "src/aikey/device.py:289"
       ],
       "source_class": "live_trial",
@@ -2876,7 +2876,7 @@
       "inventory_key": "wire_field:mac",
       "fact": "wire_field: mac",
       "code_locations": [
-        "src/aikey/device.py:883"
+        "src/aikey/device.py:884"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/interface-installed-backend-20261112.md#findings",
@@ -2937,8 +2937,8 @@
       "inventory_key": "wire_field:mode",
       "fact": "wire_field: mode",
       "code_locations": [
-        "src/aikey/device.py:912",
-        "src/aikey/device.py:934"
+        "src/aikey/device.py:913",
+        "src/aikey/device.py:935"
       ],
       "source_class": "public_documentation",
       "reference": "docs/evidence/interface-project-decisions.md#decisions",
@@ -2983,7 +2983,7 @@
       "inventory_key": "wire_field:nightMode",
       "fact": "wire_field: nightMode",
       "code_locations": [
-        "src/aikey/device.py:1557"
+        "src/aikey/device.py:1558"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-observations-20261111.md#new-scoped-evidence",
@@ -3016,8 +3016,8 @@
       "code_locations": [
         "src/aikey/aiport_candidate.py:2608",
         "src/aikey/aiport_candidate.py:2619",
-        "src/aikey/device.py:906",
-        "src/aikey/device.py:965"
+        "src/aikey/device.py:907",
+        "src/aikey/device.py:966"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/interface-installed-backend-20261112.md#findings",
@@ -3033,7 +3033,7 @@
       "inventory_key": "wire_field:passwordNew",
       "fact": "wire_field: passwordNew",
       "code_locations": [
-        "src/aikey/device.py:1598"
+        "src/aikey/device.py:1599"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -3047,8 +3047,8 @@
       "inventory_key": "wire_field:passwordOld",
       "fact": "wire_field: passwordOld",
       "code_locations": [
-        "src/aikey/device.py:1597",
-        "src/aikey/device.py:820"
+        "src/aikey/device.py:1598",
+        "src/aikey/device.py:821"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -3082,7 +3082,7 @@
         "src/aikey/aiport_candidate.py:3105",
         "src/aikey/aiport_candidate.py:3142",
         "src/aikey/aiport_candidate.py:3183",
-        "src/aikey/device.py:1385"
+        "src/aikey/device.py:1386"
       ],
       "source_class": "public_documentation",
       "reference": "docs/evidence/interface-public-protocols-20261111.md#attributed-facts",
@@ -3094,7 +3094,7 @@
       "inventory_key": "wire_field:poeType",
       "fact": "wire_field: poeType",
       "code_locations": [
-        "src/aikey/device.py:884"
+        "src/aikey/device.py:885"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/interface-installed-backend-20261112.md#findings",
@@ -3121,8 +3121,8 @@
       "inventory_key": "wire_field:protocol",
       "fact": "wire_field: protocol",
       "code_locations": [
-        "src/aikey/device.py:912",
-        "src/aikey/device.py:934"
+        "src/aikey/device.py:913",
+        "src/aikey/device.py:935"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/interface-installed-backend-20261112.md#findings",
@@ -3164,7 +3164,7 @@
       "inventory_key": "wire_field:ramType",
       "fact": "wire_field: ramType",
       "code_locations": [
-        "src/aikey/device.py:1249",
+        "src/aikey/device.py:1250",
         "src/aikey/device.py:288"
       ],
       "source_class": "live_trial",
@@ -3182,7 +3182,7 @@
       "inventory_key": "wire_field:region",
       "fact": "wire_field: region",
       "code_locations": [
-        "src/aikey/device.py:1544"
+        "src/aikey/device.py:1545"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-observations-20261111.md#new-scoped-evidence",
@@ -3230,7 +3230,7 @@
       "inventory_key": "wire_field:start",
       "fact": "wire_field: start",
       "code_locations": [
-        "src/aikey/device.py:1256",
+        "src/aikey/device.py:1257",
         "src/aikey/device.py:285"
       ],
       "source_class": "live_trial",
@@ -3279,7 +3279,7 @@
       "inventory_key": "wire_field:storageSize",
       "fact": "wire_field: storageSize",
       "code_locations": [
-        "src/aikey/device.py:885"
+        "src/aikey/device.py:886"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/live-protect-7.3.70.md#L35",
@@ -3290,7 +3290,7 @@
       "inventory_key": "wire_field:supportAiSummary",
       "fact": "wire_field: supportAiSummary",
       "code_locations": [
-        "src/aikey/device.py:866"
+        "src/aikey/device.py:867"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/interface-installed-ui-20261111.md#findings",
@@ -3304,8 +3304,8 @@
       "inventory_key": "wire_field:supportDeepMode",
       "fact": "wire_field: supportDeepMode",
       "code_locations": [
-        "src/aikey/device.py:842",
-        "src/aikey/device.py:879"
+        "src/aikey/device.py:843",
+        "src/aikey/device.py:880"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/live-protect-7.3.70.md#L40",
@@ -3316,8 +3316,8 @@
       "inventory_key": "wire_field:supportVlm",
       "fact": "wire_field: supportVlm",
       "code_locations": [
-        "src/aikey/device.py:842",
-        "src/aikey/device.py:879"
+        "src/aikey/device.py:843",
+        "src/aikey/device.py:880"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/live-protect-7.3.70.md#L40",
@@ -3328,7 +3328,7 @@
       "inventory_key": "wire_field:sysid",
       "fact": "wire_field: sysid",
       "code_locations": [
-        "src/aikey/device.py:882"
+        "src/aikey/device.py:883"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/interface-installed-backend-20261112.md#findings",
@@ -3344,7 +3344,7 @@
       "inventory_key": "wire_field:targetUri",
       "fact": "wire_field: targetUri",
       "code_locations": [
-        "src/aikey/device.py:1382"
+        "src/aikey/device.py:1383"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -3358,7 +3358,7 @@
       "inventory_key": "wire_field:thumbnailMeta",
       "fact": "wire_field: thumbnailMeta",
       "code_locations": [
-        "src/aikey/device.py:1286"
+        "src/aikey/device.py:1287"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-observations-20261111.md#new-scoped-evidence",
@@ -3375,7 +3375,7 @@
       "inventory_key": "wire_field:thumbnailMs",
       "fact": "wire_field: thumbnailMs",
       "code_locations": [
-        "src/aikey/device.py:1290"
+        "src/aikey/device.py:1291"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/interface-installed-backend-20261112.md#findings",
@@ -3423,7 +3423,7 @@
       "inventory_key": "wire_field:timeoutMs",
       "fact": "wire_field: timeoutMs",
       "code_locations": [
-        "src/aikey/device.py:1387"
+        "src/aikey/device.py:1388"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -3466,8 +3466,8 @@
       "inventory_key": "wire_field:token",
       "fact": "wire_field: token",
       "code_locations": [
-        "src/aikey/device.py:914",
-        "src/aikey/device.py:934"
+        "src/aikey/device.py:915",
+        "src/aikey/device.py:935"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/interface-installed-backend-20261112.md#findings",
@@ -3499,8 +3499,8 @@
       "inventory_key": "wire_field:type",
       "fact": "wire_field: type",
       "code_locations": [
-        "src/aikey/device.py:1142",
-        "src/aikey/device.py:882",
+        "src/aikey/device.py:1143",
+        "src/aikey/device.py:883",
         "src/aikey/protocol.py:199",
         "src/aikey/protocol.py:266"
       ],
@@ -3517,7 +3517,7 @@
       "fact": "wire_field: uptime",
       "code_locations": [
         "src/aikey/aiport_candidate.py:2686",
-        "src/aikey/device.py:884"
+        "src/aikey/device.py:885"
       ],
       "source_class": "public_documentation",
       "reference": "docs/evidence/interface-public-protocols-20261111.md#attributed-facts",
@@ -3531,10 +3531,10 @@
       "code_locations": [
         "src/aikey/aiport_candidate.py:2608",
         "src/aikey/aiport_candidate.py:2618",
-        "src/aikey/device.py:1596",
-        "src/aikey/device.py:820",
-        "src/aikey/device.py:906",
-        "src/aikey/device.py:965"
+        "src/aikey/device.py:1597",
+        "src/aikey/device.py:821",
+        "src/aikey/device.py:907",
+        "src/aikey/device.py:966"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -3548,9 +3548,9 @@
       "inventory_key": "wire_field:version",
       "fact": "wire_field: version",
       "code_locations": [
-        "src/aikey/device.py:841",
-        "src/aikey/device.py:875",
-        "src/aikey/device.py:883"
+        "src/aikey/device.py:842",
+        "src/aikey/device.py:876",
+        "src/aikey/device.py:884"
       ],
       "source_class": "protect_own_installation",
       "reference": "docs/evidence/interface-installed-backend-20261112.md#findings",
@@ -3566,7 +3566,7 @@
       "inventory_key": "wire_field:x-adopted",
       "fact": "wire_field: x-adopted",
       "code_locations": [
-        "src/aikey/device.py:994"
+        "src/aikey/device.py:995"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -3580,7 +3580,7 @@
       "inventory_key": "wire_field:x-ident",
       "fact": "wire_field: x-ident",
       "code_locations": [
-        "src/aikey/device.py:991"
+        "src/aikey/device.py:992"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -3594,7 +3594,7 @@
       "inventory_key": "wire_field:x-ip",
       "fact": "wire_field: x-ip",
       "code_locations": [
-        "src/aikey/device.py:992"
+        "src/aikey/device.py:993"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -3608,7 +3608,7 @@
       "inventory_key": "wire_field:x-mode",
       "fact": "wire_field: x-mode",
       "code_locations": [
-        "src/aikey/device.py:993"
+        "src/aikey/device.py:994"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -3622,7 +3622,7 @@
       "inventory_key": "wire_field:x-sysid",
       "fact": "wire_field: x-sysid",
       "code_locations": [
-        "src/aikey/device.py:992"
+        "src/aikey/device.py:993"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -3636,7 +3636,7 @@
       "inventory_key": "wire_field:x-type",
       "fact": "wire_field: x-type",
       "code_locations": [
-        "src/aikey/device.py:991"
+        "src/aikey/device.py:992"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",
@@ -3650,7 +3650,7 @@
       "inventory_key": "wire_field:x-version",
       "fact": "wire_field: x-version",
       "code_locations": [
-        "src/aikey/device.py:993"
+        "src/aikey/device.py:994"
       ],
       "source_class": "live_trial",
       "reference": "docs/evidence/interface-existing-channels-20261111.md#attributed-facts",

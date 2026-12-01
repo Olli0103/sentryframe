@@ -84,8 +84,9 @@ def test_a_version_without_caption_evidence_is_refused_at_config(tmp_path):
         validate_config(config)
 
 
-async def _device(tmp_path, reported, *, allow_unverified=False):
+async def _device(tmp_path, reported, *, allow_unverified=False, configured="7.4.110"):
     config = device_config()
+    config.setdefault("controller", {})["protect_version"] = configured
     del config["worker"]["test_scope"]
     continuous = policy(tmp_path)
     if allow_unverified:
@@ -185,6 +186,10 @@ async def test_unverified_override_device_admission_and_compatibility_status(tmp
     assert device.status["compatibility"]["controller_version"] is None
     assert device.status["compatibility"]["controller_version_evidence"] == "unknown_evidence"
     assert device.status["compatibility"]["unverified_controller_version_override"] is True
+
+    code, admitted, device = await _device(tmp_path / "upgrade", "7.4.110", allow_unverified=True, configured="7.3.68")
+    assert code == 95 and admitted == []
+    assert "unverified_controller_version_override" not in device.status["compatibility"]
 
     code, admitted, device = await _device(tmp_path / "no-flag", "7.4.110", allow_unverified=False)
     assert code == 95 and admitted == []
