@@ -257,10 +257,18 @@ async def test_74110_unverified_override_reads_7496_schema_and_keeps_others_refu
                                   trust_file=env["trust"], cert_file=env["ca"])
         assert [path for path, _ in env["seen"]] == ["/proxy/protect/integration/v1/meta/info"]
 
+        for pin in (None, "7.3.68"):
+            env["seen"].clear()
+            with pytest.raises(InventoryError, match="no validated camera inventory contract"):
+                await fetch_inventory("127.0.0.1", api_key_file=env["key"],
+                                      trust_file=env["trust"], cert_file=env["ca"],
+                                      allow_unverified_version=True, configured_version=pin)
+            assert [path for path, _ in env["seen"]] == ["/proxy/protect/integration/v1/meta/info"]
+
         env["seen"].clear()
         report = await fetch_inventory("127.0.0.1", api_key_file=env["key"],
                                        trust_file=env["trust"], cert_file=env["ca"],
-                                       allow_unverified_version=True)
+                                       allow_unverified_version=True, configured_version="7.4.110")
         assert report["protect_version"] == "7.4.110"
         assert report["summary"] == {"total": 11, "smart_event_candidates": 10,
                                      "legacy_ingress_needed": 0, "offline": 1}

@@ -270,7 +270,8 @@ async def _get_json(session: aiohttp.ClientSession, url: str):
 
 
 async def fetch_inventory(host: str, *, api_key_file: Path, trust_file: Path,
-                          cert_file: Path, allow_unverified_version: bool = False) -> dict:
+                          cert_file: Path, allow_unverified_version: bool = False,
+                          configured_version: str | None = None) -> dict:
     """Make only two fixed-path GETs after TLS pin validation, then return a preview."""
     try:
         address = ipaddress.ip_address(host)
@@ -297,7 +298,8 @@ async def fetch_inventory(host: str, *, api_key_file: Path, trust_file: Path,
         if (not isinstance(meta, dict)
                 or not is_supported_protect_version(
                     meta.get("applicationVersion"),
-                    allow_unverified=allow_unverified_version is True,
+                    allow_unverified=(allow_unverified_version is True
+                                      and configured_version == meta.get("applicationVersion")),
                 )):
             raise InventoryError("Protect version has no validated camera inventory contract")
         rows = await _get_json(session, base + "/cameras")

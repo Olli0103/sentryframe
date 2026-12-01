@@ -154,7 +154,8 @@ def main(argv=None):
             report = asyncio.run(fetch_inventory(config["controller"]["host"],
                 api_key_file=args.api_key_file, trust_file=args.web_trust_file,
                 cert_file=args.web_cert_file,
-                allow_unverified_version=args.allow_unverified_version))
+                allow_unverified_version=args.allow_unverified_version,
+                configured_version=config["controller"].get("protect_version")))
             atomic_private(output, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
             atomic_private(html_output, render_html(report))
             print(json.dumps({"report": str(output), "html_report": str(html_output),

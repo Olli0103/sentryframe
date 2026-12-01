@@ -106,7 +106,8 @@ def test_inventory_cli_forwards_allow_unverified_version_flag(tmp_path, monkeypa
     cert.write_text("cert")
     seen = []
 
-    async def fake_fetch(host, *, api_key_file, trust_file, cert_file, allow_unverified_version=False):
+    async def fake_fetch(host, *, api_key_file, trust_file, cert_file, allow_unverified_version=False, configured_version=None):
+        assert configured_version == json.loads(config.read_text())["controller"]["protect_version"]
         seen.append(allow_unverified_version)
         return {
             "schema": "aikey-camera-preflight/1",
