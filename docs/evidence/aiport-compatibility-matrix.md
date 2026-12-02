@@ -32,7 +32,7 @@ Live columns show each live trial separately. `indirect` means the behavior was 
 | **events** | |  |  |  | | |
 | `events.aiport_status`: EventAIPortStatus streaming and readiness flags per camera | fixture-tested | indirect | — | — | Protect 7.2.105 | explicit_opt_in |
 | `events.smart_detect_settings`: ChangeSmartDetectSettings: validated one-camera policy acknowledged, others refused | native-verified | native-verified | — | — | Protect 7.2.105 | explicit_opt_in |
-| `events.smart_detect_event`: EventSmartDetect enter, moving and leave reaching the original camera timeline | native-verified | native-verified | — | — | Protect 7.2.105 | explicit_opt_in |
+| `events.smart_detect_event`: EventSmartDetect enter and leave reaching the original camera timeline | native-verified | native-verified | — | — | Protect 7.2.105 | explicit_opt_in |
 | `events.smart_zones`: Primary smart zone parsing and conservative whole-box overlap gate | fixture-tested | indirect | — | — | Protect 7.2.105 | explicit_opt_in |
 | **lifecycle** | |  |  |  | | |
 | `lifecycle.stream_capacity_budget`: Ten-point per-instance stream capacity budget from stream dimensions | fixture-tested | — | — | — | vendor docs | explicit_opt_in |
@@ -69,10 +69,11 @@ Live columns show each live trial separately. `indirect` means the behavior was 
 - `events.smart_detect_settings`: Person reverification: Protect requested it while its Person control appeared off
 - `events.smart_detect_settings`: Sensitivity mapping
 - `events.smart_detect_settings`: Policies for vehicle, animal and package classes on a live camera
-- `events.smart_detect_event`: Person-class filtering and search indexing of the saved event
+- `events.smart_detect_event`: Live-track moving updates and their saved class
+- `events.smart_detect_event`: Consistent Person-class filtering and search indexing (an earlier Camera A trial returned zero Person results while a later three-camera live trial showed Person results on one camera after reload)
+- `events.smart_detect_event`: Event delivery from the other two cameras in the three-camera trial
 - `events.smart_detect_event`: Alarm delivery
-- `events.smart_detect_event`: Live-stream event generation
-- `events.smart_detect_event`: Multi-camera and durable operation
+- `events.smart_detect_event`: Durable multi-camera operation
 - `events.smart_zones`: Native zone enforcement acceptance
 - `events.smart_zones`: The 90% overlap threshold is an inference, not a confirmed Protect rule
 - `lifecycle.stream_capacity_budget`: Measured resource limits and the vendor per-source limits on this implementation
@@ -97,7 +98,7 @@ Live columns show each live trial separately. `indirect` means the behavior was 
 ## Contradictions and stale records
 
 - **A1** (vendor_vs_unproven_transport): The vendor FAQ forbids mixing ONVIF and Protect cameras on one AI Port, while the ONVIF transport, command payload and extra listeners of this profile are unproven. Resolution: The planner keeps the sources separate. ONVIF ingest, PTZ and recording stay unsupported until a native contract is observed.
-- **A2** (native_result_mismatch): On Protect 7.3.60 a model-backed event appeared as a Smart card on the original timeline, yet the Person filter returned zero results and the subscription updates carried an explicit empty smartDetectTypes list. Resolution: events.smart_detect_event is native-verified only for timeline appearance. Person indexing and alerts stay in missing_evidence.
+- **A2** (native_result_mismatch): On Protect 7.3.60, an earlier Camera A recorded-event trial produced a Smart card on the original timeline while the Person filter returned zero results and subscription updates carried smartDetectTypes: []. A later three-camera live-detector trial showed new Person results for one paired G3 Instant after a full page reload, linked to original-camera playback, without proving the other two cameras or repeatability. Resolution: events.smart_detect_event is native-verified only for enter/leave timeline appearance (and that single-camera post-reload observation); consistent Person indexing, moving updates, alarms and multi-camera durability stay in missing_evidence.
 
 ## Experimental activation during live trials
 

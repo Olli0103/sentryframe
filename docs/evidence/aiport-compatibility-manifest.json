@@ -39,12 +39,13 @@
     "provisioning sequence progressed: ChangeVideoSettings, ChangeIspSettings, StopService ssh, UpdateUsernamePassword, ChangeSoundLedSettings, timezone-only ChangeDeviceSettings",
     "UpdateFaceDBRequest was counted and refused with an unsupported status; Protect still showed the AI Port Online",
     "ChangeSmartDetectSettings arrived after a capability announcement and Record AI Events was enabled; a validated one-camera Person policy was acknowledged",
-    "one model-backed EventSmartDetect enter/leave pair appeared as a Smart card on the original camera timeline, including after a full page reload"
+    "one model-backed EventSmartDetect enter/leave pair appeared as a Smart card on the original camera timeline, including after a full page reload",
+    "in a later three-camera 7.3.60 live-detector trial (all three streams decoding), Protect showed new Person results for one paired G3 Instant under that camera's Person filter after a full page reload, linked to original-camera playback"
    ],
    "not_observed": [
     "fresh token-based management adoption on 7.3.60",
-    "Person-class filtering of the saved event: the Person filter returned zero results while paired and subscription updates carried empty smartDetectTypes",
-    "alarm delivery, durable multi-camera operation or sustained resource use",
+    "Person-class filtering in the earlier Camera A trial: the Person filter returned zero results while paired and subscription updates carried empty smartDetectTypes",
+    "event delivery from the other two cameras in the three-camera trial, general Person-indexing repeatability, alarm delivery, durable multi-camera operation or sustained resource use",
     "ONVIF camera pairing, ONVIF stream control, ONVIF PTZ or ONVIF recording",
     "whether Protect processed the ResetAIPortStreams reply"
    ],
@@ -506,7 +507,7 @@
   {
    "id": "events.smart_detect_event",
    "area": "events",
-   "title": "EventSmartDetect enter, moving and leave reaching the original camera timeline",
+   "title": "EventSmartDetect enter and leave reaching the original camera timeline",
    "status": "native-verified",
    "live": {
     "aiport-live-protect-7.3.60": "native-verified"
@@ -524,12 +525,13 @@
    ],
    "activation": "explicit_opt_in",
    "missing_evidence": [
-    "Person-class filtering and search indexing of the saved event",
+    "Live-track moving updates and their saved class",
+    "Consistent Person-class filtering and search indexing (an earlier Camera A trial returned zero Person results while a later three-camera live trial showed Person results on one camera after reload)",
+    "Event delivery from the other two cameras in the three-camera trial",
     "Alarm delivery",
-    "Live-stream event generation",
-    "Multi-camera and durable operation"
+    "Durable multi-camera operation"
    ],
-   "notes": "A Smart card appeared on the original timeline after reload. The class Protect assigned stayed unproven."
+   "notes": "An earlier Camera A enter/leave trial showed a Smart card on the original timeline after reload with an unproven class; a later three-camera live trial showed new Person results on one G3 Instant after reload linked to original-camera playback. Repeatability and multi-camera delivery remain unproven."
   },
   {
    "id": "events.smart_zones",
@@ -681,10 +683,11 @@
    "type": "native_result_mismatch",
    "sources": [
     "aiport-live-protect-7.3.60",
-    "docs/evidence/ai-port-firmware-contract.md"
+    "docs/evidence/ai-port-firmware-contract.md",
+    "docs/aiport-candidate.md"
    ],
-   "statement": "On Protect 7.3.60 a model-backed event appeared as a Smart card on the original timeline, yet the Person filter returned zero results and the subscription updates carried an explicit empty smartDetectTypes list.",
-   "resolution": "events.smart_detect_event is native-verified only for timeline appearance. Person indexing and alerts stay in missing_evidence."
+   "statement": "On Protect 7.3.60, an earlier Camera A recorded-event trial produced a Smart card on the original timeline while the Person filter returned zero results and subscription updates carried smartDetectTypes: []. A later three-camera live-detector trial showed new Person results for one paired G3 Instant after a full page reload, linked to original-camera playback, without proving the other two cameras or repeatability.",
+   "resolution": "events.smart_detect_event is native-verified only for enter/leave timeline appearance (and that single-camera post-reload observation); consistent Person indexing, moving updates, alarms and multi-camera durability stay in missing_evidence."
   }
  ],
  "trial_activation": {
