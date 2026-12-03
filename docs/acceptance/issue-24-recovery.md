@@ -26,7 +26,7 @@ Record exact build, identity, settings digest, indexed row count plus sample key
 4. Restore the earlier snapshot in isolation with the worker stopped.
 5. Apply the [restore gate](../uninstall-restore.md#restore-into-isolation-first)
    using the independent service ledger.
-6. Record whether restart was withheld and the per-job attempt count stayed at one.
+6. Record whether the worker reconnected and the independent service’s attempt count for the fixture job. Score both against the table below.
 
 A refusal to reconnect is a safe stop, not successful recovery. Record full
 recovery separately, using a consistent state set that includes the attempt.
@@ -38,6 +38,7 @@ Daily log: date/time and offset | host/revision | uptime/restarts | identity/set
 | Observation | Decision |
 |---|---|
 | Recovery | Same identity/settings; expected rows and sample content retained; playback succeeds. |
+| Stale-backup negative control | Pass only if the worker stayed disconnected and the service recorded exactly one attempt. A reconnect fails even if the count stayed at one. |
 | Job execution | No unexplained repeated execution or duplicate billing entry; counts alone insufficient. |
 | Duration | 72 hours and seven days logged separately; gaps explicitly unresolved. |
 
