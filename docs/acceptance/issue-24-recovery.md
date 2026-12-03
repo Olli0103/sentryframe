@@ -18,6 +18,19 @@ Record exact build, identity, settings digest, indexed row count plus sample key
 9. Run the 72-hour qualification window.
 10. Run the seven-day pilot with one log entry each day.
 
+### Stale-backup negative control (disposable system only)
+
+1. Save a snapshot before submitting the fixture job.
+2. Submit the job to a local counting model service, with no paid credentials.
+3. Stop the worker after the service records the attempt.
+4. Restore the earlier snapshot in isolation with the worker stopped.
+5. Apply the [restore gate](../uninstall-restore.md#restore-into-isolation-first)
+   using the independent service ledger.
+6. Record whether restart was withheld and the per-job attempt count stayed at one.
+
+A refusal to reconnect is a safe stop, not successful recovery. Record full
+recovery separately, using a consistent state set that includes the attempt.
+
 ## Readings after
 Daily log: date/time and offset | host/revision | uptime/restarts | identity/settings | index count/sample | attempts per job | billing ledger | playback | failures/recovery | operator.
 
