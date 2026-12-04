@@ -598,8 +598,6 @@ two seconds). Missing observations are not outages. Camera assignments are
 saved port configuration, not proof of native pairing. Startup comparison is
 about the configuration file, not the identity of loaded model weights.
 
-![Fleet overview with fictional device observations](images/management-overview.png)
-
 **Manage caption model** opens the Key's revision-checked model preview,
 catalog and optional synthetic probe. The probe tests the saved selection,
 not unsaved edits. A provider-reported model match is a self-report, not
