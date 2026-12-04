@@ -100,3 +100,26 @@ async def test_partial_failure_never_retries_or_sends_again_after_revision_chang
         await client.close()
         await server.close()
         await upstream.close()
+
+
+async def test_invalid_unicode_fields_do_not_hide_other_result(tmp_path):
+    seen = []
+    async def endpoint(request):
+        model = (await request.json())["model"]
+        seen.append(model)
+        first = model == "example-A"
+        bad = chr(0xd800)
+        return web.json_response({**reply_for("openai-compatible", bad if first else "Two shapes"),
+                                  "model": bad if first else "actual-B"})
+    upstream, site, server, client, _, path = await configured(tmp_path, endpoint)
+    try:
+        fields = await comparison_fields(client)
+        response = await client.post(ROUTE, data=fields, headers={"Origin": site.origin})
+        body = await response.text()
+        assert response.status == 200 and body.count("Withheld (invalid Unicode)") == 2
+        assert "Two shapes" in body and "actual-B" in body
+        assert seen == ["example-A", "example-B"]
+    finally:
+        await client.close()
+        await server.close()
+        await upstream.close()

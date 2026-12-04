@@ -206,6 +206,10 @@ async def compare_caption_reply(provider, image):
             return "Not reported"
         if any(key and key in value for key in keys):
             return "Withheld (credential)"
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return "Withheld (invalid Unicode)"
         return value[:limit] + ("…" if len(value) > limit else "")
     return display(reply, 1500), display(reported, 200), elapsed
 
