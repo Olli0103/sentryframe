@@ -90,15 +90,24 @@ asyncio.run(probe())
 PY
 ```
 
-Cleanup (also after a failed probe): stop and delete **only** the named test
-guest, then discard the printed disposable directory, which holds a private
-device key. Do not retry by overwriting an existing identity.
+Before startup, keep the printed test guest name and disposable state path.
+If a probe fails, `set -e` can exit the setup shell. In a **fresh Bash shell**,
+run the following and paste only the two values printed for this attempt:
 
 ```bash
-container stop "$name"
-container delete "$name"
-printf 'Disposable synthetic state: %s\n' "$root"
+read -r -p 'Test guest name: ' name
+read -r -p 'Disposable state directory: ' root
+if [[ $name =~ ^aiport-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ &&
+      $root == /*/apple-first-port.???????? ]]; then
+  container delete --force "$name" &&
+    printf 'Guest removed. Discard only this synthetic state directory: %s\n' "$root"
+fi
 ```
+
+This targets one guest whether running or stopped. If deletion reports an
+error, check `container list --all` before discarding state. Once that guest
+is confirmed absent, discard only the recorded disposable directory (it
+contains the private test key). Do not remove any deployment directory.
 
 A successful probe proves a TLS listener presenting the generated certificate
 and the passive runtime state reported above, not controller connectivity,
