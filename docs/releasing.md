@@ -160,6 +160,8 @@ draft 471305401 and its unchanged tagged source. Qualification succeeded,
 reservation failed, and every downstream job was skipped. The draft's original
 marker and empty assets must be checked again by the staging job before adoption.
 Do not pass a recovery preflight run or select the image profile for this draft.
+Do not dispatch a separate `publish: false` run: it would count as an
+intervening attempt and block this recovery.
 
 The candidate's schema-2 manifest binds the unchanged source to the repaired
 workflow digest, new execution ID and original reservation ID/run. Standard

@@ -63,6 +63,9 @@ def records(tmp_path, monkeypatch):
             return json.dumps({"total_count": state.get("jobs_total", len(state["jobs"])),
                                "jobs": state["jobs"]})
         assert argv[-1].endswith("/workflows/publish-release.yml/runs?event=workflow_dispatch&per_page=100")
+        assert argv[2:4] == ["--jq",
+                             "{total_count, workflow_runs: (.workflow_runs | map({id, head_sha, "
+                             "run_attempt, status, conclusion, created_at, run_started_at, updated_at}))}"]
         return json.dumps({"total_count": state.get("history_total", len(state["history"])),
                            "workflow_runs": state["history"]})
 
