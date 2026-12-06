@@ -254,13 +254,26 @@ def reconciled_preflight(policy, revision, origin, release_id, current, gate, en
     result["preceding_preflights"] = [previous]
     return result
 
+# The owner-dispatched b3 package attempt reserved exactly one empty draft.
+# Authorize no other package recovery without separately reviewed evidence.
+BETA_PACKAGE_RESERVATION = (
+    "47662932798", 471305401, "ca499149d376c5c8381e5eaa45ecf795ba870e39",
+)
+
+
 def context(root, revision, gate, env, run, *, profile):
     request = requested(env, gate)
     if request is None:
         gate.workflow_context(env, revision)
         return None
     origin, release_id = request
-    gate.require(profile == "image", "release_recovery_profile_unsupported")
+    beta_package = (origin, release_id, revision) == BETA_PACKAGE_RESERVATION
+    gate.require(profile == ("package" if beta_package else "image"),
+                 "release_recovery_profile_unsupported")
+    gate.require(
+        profile != "package" or not env.get("RELEASE_RECOVERY_PREFLIGHT_RUN"),
+        "release_recovery_package_preflight_unsupported",
+    )
     policy, policy_revision, current = policy_context(gate, env, run)
     gate.require(origin != current, "release_recovery_same_run_refused")
     original = original_run(root, origin, gate, run)
