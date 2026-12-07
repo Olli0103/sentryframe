@@ -3,58 +3,63 @@
 [![Security and quality](https://github.com/Olli0103/unifi-protect-local-ai/actions/workflows/security.yml/badge.svg)](https://github.com/Olli0103/unifi-protect-local-ai/actions/workflows/security.yml)
 [![Container installation](https://github.com/Olli0103/unifi-protect-local-ai/actions/workflows/container-install.yml/badge.svg)](https://github.com/Olli0103/unifi-protect-local-ai/actions/workflows/container-install.yml)
 
-Run an independent AI processor alongside UniFi Protect, with your choice of
-local or hosted inference providers. The project implements experimental AI Key
-and AI Port compatibility profiles. It is unofficial and is not affiliated with
-or endorsed by Ubiquiti. No vendor firmware or model weights are included.
+**Run AI processing alongside UniFi Protect with a model you choose.**
+Use the experimental AI Key profile for event descriptions, or AI Port for
+paired-camera streams and configured detectors. Manage both from a local web
+interface. The project is unofficial and includes no vendor firmware or model weights.
 
-## Status and compatibility
+[**Download the beta**](https://github.com/Olli0103/unifi-protect-local-ai/releases/tag/v0.1.0b3)
+· [Install and deploy](#install-and-deploy)
+· [Management screenshots](#management-in-the-browser)
+· [Compatibility](docs/compatibility.md)
 
-The first signed experimental alpha, [**0.1.0a1**](https://github.com/Olli0103/unifi-protect-local-ai/releases/tag/v0.1.0a1),
-was published on **16 November 2026**. Its 25 release assets include the wheel,
-source distribution, corresponding-source archive, notices, inventories,
-checksums and Sigstore bundles. Read the [alpha delivery and verification record](docs/alpha-release.md)
-for the exact source, manifest hash and image references.
+## Management in the browser
 
-**There is no stable release or supported release line.** The native AMD64/ARM64
-AI Key and AI Port images are built and signed, but remain **private**: this is
-not an anonymously pullable container release. Use the source-build deployment
-paths below unless you have authorized registry access. No PyPI publication is
-provided; do not assume a similarly named package belongs to this project.
+![Management fleet overview showing one configured AI Key and its observed runtime status](docs/screenshots/fleet-overview.png)
 
-Native observations cover selected Protect 7.3.x versions, including 7.3.74,
-with different results per feature and profile. They do not establish support
-for every controller, camera, firmware or network layout. Full feature parity,
-recognition quality, independent first-install acceptance and sustained-operation
-qualification remain open. Read the [compatibility matrix](docs/evidence/compatibility-matrix.md)
-and [known limitations](docs/compatibility.md) before connecting a device.
+*Fleet overview: see configured profiles and distinguish saved settings from
+observed runtime state. Screenshots are from the actual interface with fictional
+data; no Protect controller or inference provider was contacted.*
 
-| Profile | What it does | Deployment path |
-| --- | --- | --- |
-| AI Key | Processes controller-requested descriptions and optional search/recognition tasks | [Linux / Docker Compose](docs/nas-deployment.md), [Apple container](docs/apple-container.md) |
-| AI Port | Presents a separate processor identity for paired camera streams and explicitly configured detectors | [AI Port Linux installation](docs/aiport-install.md), [networking reference](docs/aiport-nas-compose.md) |
-| Control site | Authenticated local setup, provider/model settings, camera scope and reviewed configuration changes | [Operator workflows](docs/device-workflows.md), [control-site reference](docs/control-site.md) |
+<details>
+<summary>First-run AI Key setup and caption model screens</summary>
 
-AI Key and AI Port are separate identities and configurations, not interchangeable
-startup modes. ONVIF metadata planning exists; working ONVIF ingest, PTZ and
-recording control are not implemented.
+### First-run AI Key setup
+
+The [authenticated setup wizard](docs/first-run.md#authenticated-browser-preparation)
+prepares a fresh private configuration. It does not start or adopt the Key.
+
+![First-run AI Key setup form with example controller and model configuration](docs/screenshots/first-run-ai-key.png)
+
+### Caption model
+
+The [control site](docs/control-site.md) separates previewing a model change
+from saving it and from running a synthetic test.
+
+![Caption model workspace showing the saved model and separate preview and catalog actions](docs/screenshots/caption-model.png)
+
+</details>
 
 ## Install and deploy
 
-Start with the [deployment guide](docs/deployment.md). Verify downloaded alpha
-assets using the [release procedure](docs/releasing.md#verify-before-installation).
-The deployment guide covers source selection,
-requirements, a non-container AI Key installation, trust, adoption, verification,
-updates and rollback. It also links the Docker, AI Port and Apple-specific paths.
+| I want to… | Start here |
+| --- | --- |
+| Install the public Python beta | [Download the wheel or source archive](https://github.com/Olli0103/unifi-protect-local-ai/releases/tag/v0.1.0b3) and [verify it before installation](docs/releasing.md#verify-before-installation). Then follow the host setup in the [deployment guide](docs/deployment.md). |
+| Set up an AI Key with containers | [Linux / NAS Docker Compose](docs/nas-first-run.md) or [Apple Container](docs/apple-container.md). |
+| Set up an AI Port | [Linux Docker](docs/aiport-install.md) or [Apple Container](docs/apple-port-first.md). AI Key and AI Port use separate identities and state. |
+| Try the interface without connecting Protect | [Read-only synthetic demo](docs/synthetic-demo.md). It needs no credentials and cannot adopt devices or run inference. |
 
-For a fresh Linux installation with a verified image and no checkout, use the
-[release-directory Key and management recipe](docs/release-directory-install.md).
+**The public beta is a Python prerelease, not a container release.** There is no
+stable release or official PyPI package. Build containers from reviewed source
+unless you already have access to a verified image. The
+[checkout-free Linux management recipe](docs/release-directory-install.md)
+requires such an image. The earlier signed alpha and its private image
+references are documented in the [alpha verification record](docs/alpha-release.md).
 
-You need Python 3.12+ for a host install, a trusted private network, persistent
-private storage, independently verified controller TLS trust and an explicitly
-chosen vision-capable model. Linux containers support AMD64 and ARM64 builds.
-Optional detectors, speech, face recognition and search need additional models
-or services. They are not installed or enabled by the base image.
+For a host install you need Python 3.12+, a trusted private network, persistent
+private storage, independently verified controller TLS trust and a vision-capable
+model you explicitly select. Optional detectors, speech, face recognition and
+search need additional models or services; the base image does not enable them.
 
 **Controller TLS compatibility:** In a [Protect 7.4.114 field comparison](https://github.com/Olli0103/unifi-protect-local-ai/issues/398#issuecomment-7440634954),
 both runtimes contacted the same control endpoint and matched the imported
@@ -89,9 +94,14 @@ verify that it does not forward requests elsewhere. Hosted services may charge
 for requests and retain data under their own policies. No provider fallback is
 enabled automatically. See [provider configuration](docs/providers.md).
 
-Try the credentials-free [synthetic control-site demo](docs/synthetic-demo.md)
-if you want to inspect the interface before configuring a controller. Its data
-is fictional and it cannot adopt devices or run real inference.
+## Status and compatibility
+
+Selected Protect 7.3.x and 7.4.x builds have feature-specific observations in the
+[compatibility matrix](docs/evidence/compatibility-matrix.md). They do not prove
+full parity, recognition quality or compatibility with every camera, controller
+or network. AI Port has a scoped ONVIF relay path; general native ONVIF pairing
+compatibility, PTZ tracking and recording control are not established. See the
+[known limitations](docs/compatibility.md) before connecting a device.
 
 ## Run the local lab
 

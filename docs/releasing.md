@@ -273,7 +273,17 @@ approved commit. For the recovered 0.1.0a1 alpha they differ: use policy
 `--signer-digest` below, and independently check artifact source
 `a3da9c21715dade37fbe3a25529fa85fd17dc430` through the signed manifest's recovery
 binding and shipped source. Do not substitute the older artifact-source SHA for
-the executing policy's attestation identity. Set `ACTUAL_FULL_COMMIT` accordingly:
+the executing policy's attestation identity.
+
+For the recovered [0.1.0b3 Python beta](https://github.com/Olli0103/unifi-protect-local-ai/releases/tag/v0.1.0b3),
+use `20587ac0cd80615c5bb34e2e360f6cefe4b7c2ec` for both digest flags.
+The [signing run](https://github.com/Olli0103/unifi-protect-local-ai/actions/runs/47688494269)
+executed from that `main` commit; the tag and artifact source instead point to
+`ca499149d376c5c8381e5eaa45ecf795ba870e39`. Check that source through the
+verified manifest and its recovery binding. This beta has no container images
+or container source bundle to verify.
+
+Set `ACTUAL_FULL_COMMIT` to the applicable signing-policy commit:
 
 ```sh
 gh attestation verify release.json \
