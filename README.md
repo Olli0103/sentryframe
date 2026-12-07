@@ -1,9 +1,9 @@
-# Local AI Processor for UniFi Protect
+# SentryFrame
 
 [![Security and quality](https://github.com/Olli0103/unifi-protect-local-ai/actions/workflows/security.yml/badge.svg)](https://github.com/Olli0103/unifi-protect-local-ai/actions/workflows/security.yml)
 [![Container installation](https://github.com/Olli0103/unifi-protect-local-ai/actions/workflows/container-install.yml/badge.svg)](https://github.com/Olli0103/unifi-protect-local-ai/actions/workflows/container-install.yml)
 
-**Run AI processing alongside UniFi Protect with a model you choose.**
+**Independent AI for UniFi Protect.** Run it with a model you choose.
 Use the experimental AI Key profile for event descriptions, or AI Port for
 paired-camera streams and configured detectors. Manage both from a local web
 interface. The project is unofficial and includes no vendor firmware or model weights.
@@ -44,7 +44,7 @@ from saving it and from running a synthetic test.
 
 | I want to… | Start here |
 | --- | --- |
-| Install the public Python beta | [Download the wheel or source archive](https://github.com/Olli0103/unifi-protect-local-ai/releases/tag/v0.1.0b3) and [verify it before installation](docs/releasing.md#verify-before-installation). Then follow the host setup in the [deployment guide](docs/deployment.md). |
+| Install the public Python beta | [Verify and install the released beta wheel](docs/releasing.md#install-the-verified-python-beta), then [prepare a fresh AI Key](docs/deployment.md#2-prepare-a-fresh-ai-key). |
 | Set up an AI Key with containers | [Linux / NAS Docker Compose](docs/nas-first-run.md) or [Apple Container](docs/apple-container.md). |
 | Set up an AI Port | [Linux Docker](docs/aiport-install.md) or [Apple Container](docs/apple-port-first.md). AI Key and AI Port use separate identities and state. |
 | Try the interface without connecting Protect | [Read-only synthetic demo](docs/synthetic-demo.md). It needs no credentials and cannot adopt devices or run inference. |
@@ -97,7 +97,8 @@ enabled automatically. See [provider configuration](docs/providers.md).
 ## Status and compatibility
 
 Selected Protect 7.3.x and 7.4.x builds have feature-specific observations in the
-[compatibility matrix](docs/evidence/compatibility-matrix.md). They do not prove
+[AI Key matrix](docs/evidence/compatibility-matrix.md) and
+[AI Port matrix](docs/evidence/aiport-compatibility-matrix.md). They do not prove
 full parity, recognition quality or compatibility with every camera, controller
 or network. AI Port has a scoped ONVIF relay path; general native ONVIF pairing
 compatibility, PTZ tracking and recording control are not established. See the
@@ -164,4 +165,4 @@ its development via [GitHub Sponsors](https://github.com/sponsors/Olli0103).
 
 ## Star history
 
-[![Star history for unifi-protect-local-ai](https://api.star-history.com/svg?repos=Olli0103/unifi-protect-local-ai&type=Date)](https://star-history.com/#Olli0103/unifi-protect-local-ai&Date)
+[![Star history for SentryFrame](https://api.star-history.com/svg?repos=Olli0103/unifi-protect-local-ai&type=Date)](https://star-history.com/#Olli0103/unifi-protect-local-ai&Date)

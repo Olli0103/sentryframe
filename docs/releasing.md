@@ -306,6 +306,30 @@ asset hashes and OCI configuration IDs are different identities: an image SBOM
 identifies the configuration ID, while provenance subjects use registry manifest
 or index digests. Never substitute one for the other.
 
+### Install the verified Python beta
+
+Download the wheel, source distribution and verification assets from the
+[0.1.0b3 release](https://github.com/Olli0103/unifi-protect-local-ai/releases/tag/v0.1.0b3).
+Complete the checks above for both distribution files and verify their hashes
+against the verified `SHA256SUMS`. Do not substitute files from the default
+branch. Run the following in a fresh directory with the two verified
+distributions, using Python 3.12 or newer:
+
+```sh
+tar -xzf local_aikey-0.1.0b3.tar.gz local_aikey-0.1.0b3/requirements-runtime.lock
+python3 -m venv .venv
+.venv/bin/python -m pip install --no-deps -r local_aikey-0.1.0b3/requirements-runtime.lock
+.venv/bin/python -m pip install --no-deps ./local_aikey-0.1.0b3-py3-none-any.whl
+.venv/bin/python -m pip check
+.venv/bin/python -m pip show local-aikey
+```
+
+The version should be `0.1.0b3`. The source distribution supplies the matching
+runtime lock; the wheel is the installed artifact. Continue with the host
+[deployment requirements](deployment.md#requirements) and
+[step 2: prepare a fresh AI Key](deployment.md#2-prepare-a-fresh-ai-key) in
+the same directory, without repeating the source-checkout installation step.
+
 ## Interrupted attempts and support boundaries
 
 No publisher deletes public state, overwrites assets, repeats an uncertain push
