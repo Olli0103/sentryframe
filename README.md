@@ -15,7 +15,7 @@ interface. The project is unofficial and includes no vendor firmware or model we
 
 ## Management in the browser
 
-![Management fleet overview showing one configured AI Key and its observed runtime status](docs/screenshots/fleet-overview.png)
+![Management fleet overview showing one configured AI Key and its observed runtime status](https://raw.githubusercontent.com/Olli0103/unifi-protect-local-ai/42cd1083f88b45fb1bd0b85dfb0f9ae435d8cd59/fleet-overview.png)
 
 *Fleet overview: see configured profiles and distinguish saved settings from
 observed runtime state. Screenshots are from the actual interface with fictional
@@ -29,14 +29,14 @@ data; no Protect controller or inference provider was contacted.*
 The [authenticated setup wizard](docs/first-run.md#authenticated-browser-preparation)
 prepares a fresh private configuration. It does not start or adopt the Key.
 
-![First-run AI Key setup form with example controller and model configuration](docs/screenshots/first-run-ai-key.png)
+![First-run AI Key setup form with example controller and model configuration](https://raw.githubusercontent.com/Olli0103/unifi-protect-local-ai/42cd1083f88b45fb1bd0b85dfb0f9ae435d8cd59/first-run-ai-key.png)
 
 ### Caption model
 
 The [control site](docs/control-site.md) separates previewing a model change
 from saving it and from running a synthetic test.
 
-![Caption model workspace showing the saved model and separate preview and catalog actions](docs/screenshots/caption-model.png)
+![Caption model workspace showing the saved model and separate preview and catalog actions](https://raw.githubusercontent.com/Olli0103/unifi-protect-local-ai/42cd1083f88b45fb1bd0b85dfb0f9ae435d8cd59/caption-model.png)
 
 </details>
 
