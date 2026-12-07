@@ -1,21 +1,21 @@
 # SentryFrame
 
-[![Security and quality](https://github.com/Olli0103/unifi-protect-local-ai/actions/workflows/security.yml/badge.svg)](https://github.com/Olli0103/unifi-protect-local-ai/actions/workflows/security.yml)
-[![Container installation](https://github.com/Olli0103/unifi-protect-local-ai/actions/workflows/container-install.yml/badge.svg)](https://github.com/Olli0103/unifi-protect-local-ai/actions/workflows/container-install.yml)
+[![Security and quality](https://github.com/Olli0103/sentryframe/actions/workflows/security.yml/badge.svg)](https://github.com/Olli0103/sentryframe/actions/workflows/security.yml)
+[![Container installation](https://github.com/Olli0103/sentryframe/actions/workflows/container-install.yml/badge.svg)](https://github.com/Olli0103/sentryframe/actions/workflows/container-install.yml)
 
 **Independent AI for UniFi Protect.** Run it with a model you choose.
 Use the experimental AI Key profile for event descriptions, or AI Port for
 paired-camera streams and configured detectors. Manage both from a local web
 interface. The project is unofficial and includes no vendor firmware or model weights.
 
-[**Download the beta**](https://github.com/Olli0103/unifi-protect-local-ai/releases/tag/v0.1.0b3)
+[**Download the beta**](https://github.com/Olli0103/sentryframe/releases/tag/v0.1.0b3)
 · [Install and deploy](#install-and-deploy)
 · [Management screenshots](#management-in-the-browser)
 · [Compatibility](docs/compatibility.md)
 
 ## Management in the browser
 
-![Management fleet overview showing one configured AI Key and its observed runtime status](https://raw.githubusercontent.com/Olli0103/unifi-protect-local-ai/42cd1083f88b45fb1bd0b85dfb0f9ae435d8cd59/fleet-overview.png)
+![Management fleet overview showing one configured AI Key and its observed runtime status](https://raw.githubusercontent.com/Olli0103/sentryframe/42cd1083f88b45fb1bd0b85dfb0f9ae435d8cd59/fleet-overview.png)
 
 *Fleet overview: see configured profiles and distinguish saved settings from
 observed runtime state. Screenshots are from the actual interface with fictional
@@ -29,14 +29,14 @@ data; no Protect controller or inference provider was contacted.*
 The [authenticated setup wizard](docs/first-run.md#authenticated-browser-preparation)
 prepares a fresh private configuration. It does not start or adopt the Key.
 
-![First-run AI Key setup form with example controller and model configuration](https://raw.githubusercontent.com/Olli0103/unifi-protect-local-ai/42cd1083f88b45fb1bd0b85dfb0f9ae435d8cd59/first-run-ai-key.png)
+![First-run AI Key setup form with example controller and model configuration](https://raw.githubusercontent.com/Olli0103/sentryframe/42cd1083f88b45fb1bd0b85dfb0f9ae435d8cd59/first-run-ai-key.png)
 
 ### Caption model
 
 The [control site](docs/control-site.md) separates previewing a model change
 from saving it and from running a synthetic test.
 
-![Caption model workspace showing the saved model and separate preview and catalog actions](https://raw.githubusercontent.com/Olli0103/unifi-protect-local-ai/42cd1083f88b45fb1bd0b85dfb0f9ae435d8cd59/caption-model.png)
+![Caption model workspace showing the saved model and separate preview and catalog actions](https://raw.githubusercontent.com/Olli0103/sentryframe/42cd1083f88b45fb1bd0b85dfb0f9ae435d8cd59/caption-model.png)
 
 </details>
 
@@ -61,7 +61,7 @@ private storage, independently verified controller TLS trust and a vision-capabl
 model you explicitly select. Optional detectors, speech, face recognition and
 search need additional models or services; the base image does not enable them.
 
-**Controller TLS compatibility:** In a [Protect 7.4.114 field comparison](https://github.com/Olli0103/unifi-protect-local-ai/issues/398#issuecomment-7440634954),
+**Controller TLS compatibility:** In a [Protect 7.4.114 field comparison](https://github.com/Olli0103/sentryframe/issues/398#issuecomment-7440634954),
 both runtimes contacted the same control endpoint and matched the imported
 fingerprint. The controller presented an X.509 v1 certificate without Basic
 Constraints. The tests used the same project revision, not the released wheel.
@@ -80,7 +80,7 @@ and OpenSSL versions used by the service and check the certificate for the
 independently. Keep certificate and hostname verification and the pin enabled;
 a matching fingerprint alone does not establish a valid TLS connection.
 
-**Before adoption:** In the [7.4.114 trial](https://github.com/Olli0103/unifi-protect-local-ai/issues/398),
+**Before adoption:** In the [7.4.114 trial](https://github.com/Olli0103/sentryframe/issues/398),
 the new Key repeatedly logged `Control connection failed (ContractError)` before
 adoption. The operator adopted it through the normal Protect interface and then
 confirmed both `adopted: true` and `connected: true`. The message alone does
@@ -110,8 +110,8 @@ The lab uses synthetic loopback controller, media, model and embedding services.
 It does not contact Protect or send images to an external model.
 
 ```sh
-git clone https://github.com/Olli0103/unifi-protect-local-ai.git
-cd unifi-protect-local-ai
+git clone https://github.com/Olli0103/sentryframe.git
+cd sentryframe
 python3 -m venv .venv
 .venv/bin/python -m pip install '.[dev,database]'
 .venv/bin/local-aikey lab --output lab-results.json
@@ -145,7 +145,7 @@ results, search, restart recovery and quality are separate acceptance steps.
 - [Control site](docs/control-site.md) and [operator workflows](docs/device-workflows.md)
 - [Updates, pause, uninstall and restore](docs/uninstall-restore.md)
 - [Compatibility and dated evidence](docs/evidence/README.md)
-- [Roadmap](PLAN.md), [changelog](CHANGELOG.md) and [open issues](https://github.com/Olli0103/unifi-protect-local-ai/issues)
+- [Roadmap](PLAN.md), [changelog](CHANGELOG.md) and [open issues](https://github.com/Olli0103/sentryframe/issues)
 - [Contributing](CONTRIBUTING.md), [maintenance](MAINTAINERS.md) and [security policy](SECURITY.md)
 
 Project-authored code is licensed under [Apache-2.0](LICENSE). Third-party code,
@@ -155,8 +155,8 @@ this README does not approve a release or firmware/model redistribution.
 
 ## Community contributors
 
-- [@KingStraasha](https://github.com/KingStraasha) contributed the [original opt-in for unverified Protect versions](https://github.com/Olli0103/unifi-protect-local-ai/pull/348) and shared a [field report on captions and speech-to-text with Protect 7.4.112](https://github.com/Olli0103/unifi-protect-local-ai/issues/347).
-- [@carlosduque-incoxe](https://github.com/carlosduque-incoxe) submitted [four patches through issue comments](https://github.com/Olli0103/unifi-protect-local-ai/pull/337): recovery journaling, camera lifecycle handling, Spanish search filters, and compatibility reporting.
+- [@KingStraasha](https://github.com/KingStraasha) contributed the [original opt-in for unverified Protect versions](https://github.com/Olli0103/sentryframe/pull/348) and shared a [field report on captions and speech-to-text with Protect 7.4.112](https://github.com/Olli0103/sentryframe/issues/347).
+- [@carlosduque-incoxe](https://github.com/carlosduque-incoxe) submitted [four patches through issue comments](https://github.com/Olli0103/sentryframe/pull/337): recovery journaling, camera lifecycle handling, Spanish search filters, and compatibility reporting.
 
 ## Support the project
 
@@ -165,4 +165,4 @@ its development via [GitHub Sponsors](https://github.com/sponsors/Olli0103).
 
 ## Star history
 
-[![Star history for SentryFrame](https://api.star-history.com/svg?repos=Olli0103/unifi-protect-local-ai&type=Date)](https://star-history.com/#Olli0103/unifi-protect-local-ai&Date)
+[![Star history for SentryFrame](https://api.star-history.com/svg?repos=Olli0103/sentryframe&type=Date)](https://star-history.com/#Olli0103/sentryframe&Date)

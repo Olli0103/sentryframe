@@ -275,7 +275,7 @@ approved commit. For the recovered 0.1.0a1 alpha they differ: use policy
 binding and shipped source. Do not substitute the older artifact-source SHA for
 the executing policy's attestation identity.
 
-For the recovered [0.1.0b3 Python beta](https://github.com/Olli0103/unifi-protect-local-ai/releases/tag/v0.1.0b3),
+For the recovered [0.1.0b3 Python beta](https://github.com/Olli0103/sentryframe/releases/tag/v0.1.0b3),
 use `20587ac0cd80615c5bb34e2e360f6cefe4b7c2ec` for both digest flags.
 The [signing run](https://github.com/Olli0103/unifi-protect-local-ai/actions/runs/47688494269)
 executed from that `main` commit; the tag and artifact source instead point to
@@ -309,7 +309,7 @@ or index digests. Never substitute one for the other.
 ### Install the verified Python beta
 
 Download the wheel, source distribution and verification assets from the
-[0.1.0b3 release](https://github.com/Olli0103/unifi-protect-local-ai/releases/tag/v0.1.0b3).
+[0.1.0b3 release](https://github.com/Olli0103/sentryframe/releases/tag/v0.1.0b3).
 Complete the checks above for both distribution files and verify their hashes
 against the verified `SHA256SUMS`. Do not substitute files from the default
 branch. Run the following in a fresh directory with the two verified
