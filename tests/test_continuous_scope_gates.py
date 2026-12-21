@@ -8,7 +8,12 @@ from aikey import camera_registry
 from aikey.camera_registry import CameraRegistry
 from aikey.config import ConfigError, defaults, validate_config
 from aikey.device import DeviceService
-from aikey.protocol import CONTINUOUS_CAPTION_VERSIONS, UNVERIFIED_OVERRIDE_VERSIONS, decode_message
+from aikey.protocol import (
+    CONTINUOUS_CAPTION_VERSIONS,
+    CONTROLLER_VERSION_EVIDENCE,
+    UNVERIFIED_OVERRIDE_VERSIONS,
+    decode_message,
+)
 from test_basic_descriptions import command, device_config, wire
 from test_continuous_admission import MutableRegistry, policy
 
@@ -154,7 +159,7 @@ async def test_a_reported_upgrade_revokes_caption_admission_despite_the_old_conf
 
 def test_unverified_override_config_gate_and_boolean_validation(tmp_path):
     assert CONTINUOUS_CAPTION_VERSIONS == {"7.3.60", "7.3.68", "7.3.70", "7.3.74"}
-    assert UNVERIFIED_OVERRIDE_VERSIONS == frozenset({"7.4.110", "7.4.114"})
+    assert UNVERIFIED_OVERRIDE_VERSIONS == frozenset({"7.4.110", "7.4.114", "7.4.119"})
 
     defaulted = validate_config(_config(tmp_path))
     assert defaulted["worker"]["continuous"]["allow_unverified_controller_version"] is False
@@ -193,6 +198,37 @@ def test_protect_7_4_114_is_an_explicit_unverified_override(tmp_path):
         validate_config(refused)
 
 
+def test_protect_7_4_119_is_an_explicit_unverified_override(tmp_path):
+    assert "7.4.119" in UNVERIFIED_OVERRIDE_VERSIONS
+    assert "7.4.119" not in CONTINUOUS_CAPTION_VERSIONS
+    assert "7.4.119" not in CONTROLLER_VERSION_EVIDENCE
+
+    allowed = _config(tmp_path, allow_unverified_controller_version=True)
+    allowed["controller"]["protect_version"] = "7.4.119"
+    validated = validate_config(allowed)
+    assert validated["controller"]["protect_version"] == "7.4.119"
+    assert validated["worker"]["continuous"]["allow_unverified_controller_version"] is True
+
+    refused = _config(tmp_path)
+    refused["controller"]["protect_version"] = "7.4.119"
+    with pytest.raises(ConfigError, match="caption evidence"):
+        validate_config(refused)
+
+
+async def test_protect_7_4_119_device_admission_requires_override_flag(tmp_path):
+    code, admitted, device = await _device(tmp_path / "no-flag", "7.4.119", allow_unverified=False, configured="7.4.119")
+    assert code == 95 and admitted == []
+    assert device.status["recognize_key_frames"]["phase_counts"]["controller_version_unverified"] == 1
+    assert device.status["compatibility"]["controller_version_evidence"] == "unknown"
+    assert "unverified_controller_version_override" not in device.status["compatibility"]
+
+    code, admitted, device = await _device(tmp_path / "override", "7.4.119", allow_unverified=True, configured="7.4.119")
+    assert code == 0 and admitted == ["camera-fixture"]
+    assert device.status["compatibility"]["controller_version"] is None
+    assert device.status["compatibility"]["controller_version_evidence"] == "unknown_evidence"
+    assert device.status["compatibility"]["unverified_controller_version_override"] is True
+
+
 async def test_unverified_override_device_admission_and_compatibility_status(tmp_path):
     code, admitted, device = await _device(tmp_path, "7.4.110", allow_unverified=True)
     assert code == 0 and admitted == ["camera-fixture"]
@@ -212,9 +248,66 @@ async def test_unverified_override_device_admission_and_compatibility_status(tmp
 
     code, admitted, device = await _device(tmp_path / "other-ver", "7.4.111", allow_unverified=True)
     assert code == 95 and admitted == []
-    assert device.status["recognize_key_frames"]["phase_counts"]["controller_version_unverified"] == 1
-    assert device.status["compatibility"]["controller_version_evidence"] == "unknown"
-    assert "unverified_controller_version_override" not in device.status["compatibility"]
+
+
+async def test_unverified_controller_blocks_on_demand_and_shared_camera_captions(tmp_path):
+    from aikey import clip
+    from aikey.device import CommandFailure
+    from aikey.worker import JobProcessor
+    from test_find_anything import roi
+
+    config = device_config()
+    config["runtime"]["mode"] = "lab"
+    config.setdefault("controller", {})["protect_version"] = "7.3.68"
+    del config["worker"]["test_scope"]
+    config["worker"].update(callback_mode="enabled", request_mp4_exports=True,
+                            continuous=policy(tmp_path))
+    config["search"] = {"enabled": True, "profile": clip.PROFILE}
+    config["inference"] = {"model": "synthetic-test-only"}
+    config["controller_origins"] = ["https://127.0.0.1"]
+    config["find_anything"] = {
+        "clip_server": "http://127.0.0.1:9",
+        "index_camera_ids": ["camera-fixture"],
+        "max_objects": 4,
+    }
+    config["face_recognition"] = {
+        "server": "http://127.0.0.1:9",
+        "camera_ids": ["camera-fixture"],
+    }
+    registry = MutableRegistry("camera-fixture")
+    holder = {}
+    worker = JobProcessor(
+        config, tmp_path, camera_registry=registry,
+        continuous_controller_verified=lambda: holder["device"]._continuous_controller_verified(),
+    )
+    device = DeviceService(config, tmp_path, worker.submit, camera_registry=registry)
+    holder["device"] = device
+
+    # RequestAI :7968/on_demand_inference must be refused with CommandFailure(95).
+    with pytest.raises(CommandFailure) as exc_info:
+        await device._command("RequestAI", {
+            "targetUri": ":7968/on_demand_inference",
+            "timeoutMs": 5000,
+            "resUrl": "/internal/aiprocessors/upload",
+            "payload": {
+                "cameraId": "camera-fixture",
+                "eventId": "event-fixture",
+                "timestamp": 1000,
+                "videoUrl": "/internal/aiprocessors/video/export?camera=camera-fixture&start=1000&end=2000",
+            },
+        })
+    assert exc_info.value.code == 95
+
+    # With unverified controller, a shared index+face+caption camera routes
+    # recognizeKeyFrames(postVLM=True) to local-only normalization (zero captions).
+    unverified = command("unverified")
+    unverified["payload"]["thumbnailMs"] = [6000]
+    unverified["payload"]["thumbnailMeta"] = [roi(7, 6000, [100, 200, 300, 400])]
+    normalized = worker._normalize(unverified)
+    assert normalized[2] == "indexKeyFrames"
+    assert worker.captions["admitted"] == 0
+    assert not (tmp_path / "caption-budget.json").exists()
+    await worker.stop()
 
 
 async def test_camera_registry_forwards_unverified_override_to_inventory(monkeypatch, tmp_path):

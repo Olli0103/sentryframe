@@ -35,13 +35,21 @@ import argparse
 import asyncio
 import io
 import json
+import math
 from pathlib import Path
 from .encoding_identity import TEXT_ENCODING, artifact_revision
 from typing import Any, Callable
 
-from aiohttp import web
+from aiohttp import BodyPartReader, web
+from aiohttp.http_exceptions import BadHttpMessage
+
+from .multipart_input import read_part
 
 _MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_MAX_IMAGE_SIDE = 8192
+_MAX_IMAGE_PIXELS = 40_000_000
+_MAX_JSON_BYTES = 512 * 1024
+_MAX_PENDING_REQUESTS = 8
 _MAX_TEXTS = 32
 _MAX_TEXT_CHARS = 8192
 _MAX_TAGS = 32
@@ -50,6 +58,7 @@ _TAG_MEAN = (0.485, 0.456, 0.406)
 _TAG_STD = (0.229, 0.224, 0.225)
 _FACE_SIZE = 512
 _MIN_FACE_SIDE = 24
+_MAX_ENHANCE_SIDE = 2048
 # A crop is the face plus 1.6x context; under 64 px the face is below about
 # 40 px and any restorer invents it (1 Oct). Applies with the aligned path.
 _MIN_ALIGNED_CROP_SIDE = 64
@@ -107,7 +116,9 @@ def _picture(jpeg: bytes):
     from PIL import Image
     try:
         picture = Image.open(io.BytesIO(jpeg))
-        if picture.format != "JPEG" or max(picture.size) > 8192:
+        if (picture.format != "JPEG" or picture.width <= 0 or picture.height <= 0
+                or max(picture.size) > _MAX_IMAGE_SIDE
+                or picture.width * picture.height > _MAX_IMAGE_PIXELS):
             raise InputError("JPEG required")
         return picture.convert("RGB")
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
@@ -126,7 +137,13 @@ def tag_pixels(picture):
 
 def select_tags(probabilities, names: list[str], thresholds: list[float]) -> list[dict[str, Any]]:
     """Tags whose probability exceeds their RAM++ class threshold, strongest first."""
-    chosen = [(float(p), name) for p, name, bar in zip(probabilities, names, thresholds) if p > bar]
+    chosen = []
+    for p, name, bar in zip(probabilities, names, thresholds):
+        score = float(p)
+        if not math.isfinite(score):
+            raise RuntimeError("non-finite tag score")
+        if score > bar:
+            chosen.append((score, name))
     chosen.sort(key=lambda item: (-item[0], item[1]))
     return [{"tag": name, "confScore": round(p, 4)} for p, name in chosen[:_MAX_TAGS]]
 
@@ -183,6 +200,9 @@ def restore_aligned_face(run: Callable[[Any], Any], detect: Callable[[Any], Any]
         restored = restore_face(run, picture)
         return (restored, False) if restored else None
     det = a * d - b * c
+    if not math.isfinite(det) or abs(det) <= 1e-9:
+        restored = restore_face(run, picture)
+        return (restored, False) if restored else None
     # PIL maps output to input: crop -> template is inverted to warp the crop.
     ia, ib, ic, id_ = d / det, -b / det, -c / det, a / det
     aligned = picture.transform((_FACE_SIZE, _FACE_SIZE), Image.Transform.AFFINE,
@@ -192,9 +212,11 @@ def restore_aligned_face(run: Callable[[Any], Any], detect: Callable[[Any], Any]
     output = run(((pixels - 0.5) / 0.5).transpose(2, 0, 1)[None])
     output = numpy.clip((numpy.asarray(output)[0].transpose(1, 2, 0) + 1) / 2, 0, 1)
     face = Image.fromarray((output * 255 + 0.5).astype(numpy.uint8))
-    # Enlarge the crop until the face reaches the restorer's resolution (at most 4x).
-    k = max(1.0, min(4.0, (a * a + c * c) ** 0.5))
-    size = (round(width * k), round(height * k))
+    # Enlarge the crop until the face reaches the restorer's resolution (at most 4x,
+    # capped so the output never exceeds the worker's _MAX_ENHANCE_SIDE limit).
+    scale_cap = _MAX_ENHANCE_SIDE / max(width, height)
+    k = min(4.0, max(1.0, (a * a + c * c) ** 0.5), scale_cap)
+    size = (max(1, round(width * k)), max(1, round(height * k)))
     canvas = picture.resize(size, Image.Resampling.BICUBIC)
     forward = (a / k, b / k, tx, c / k, d / k, ty)
     pasted = face.transform(size, Image.Transform.AFFINE, forward, resample=Image.Resampling.BICUBIC)
@@ -222,8 +244,9 @@ def restore_face(run: Callable[[Any], Any], picture):
     output = numpy.clip((numpy.asarray(output)[0].transpose(1, 2, 0) + 1) / 2, 0, 1)
     restored = Image.fromarray((output * 255 + 0.5).astype(numpy.uint8))
     scale = max(1.0, _FACE_SIZE / side)
-    if scale == 1.0:
-        restored = restored.resize((side, side), Image.Resampling.BICUBIC)
+    scale = min(scale, _MAX_ENHANCE_SIDE / max(width, height))
+    if scale <= 1.0:
+        restored = restored.resize((max(1, round(side * scale)),) * 2, Image.Resampling.BICUBIC)
     else:
         restored = restored.resize((round(side * scale),) * 2, Image.Resampling.BICUBIC)
     crop = restored.crop(tuple(round(v * scale) for v in box))
@@ -387,8 +410,10 @@ class Models:
     def reidentify(self, jpeg: bytes) -> list[float]:
         import numpy
         vector = numpy.asarray(self.reid(reid_pixels(_picture(jpeg)))[0][0], dtype=numpy.float64)
+        if not numpy.isfinite(vector).all():
+            raise RuntimeError("non-finite re-ID vector")
         norm = float(numpy.linalg.norm(vector))
-        if not norm or norm != norm:
+        if not math.isfinite(norm) or norm <= 0:
             raise RuntimeError("empty re-ID vector")
         return [round(float(v) / norm, 6) for v in vector]
 
@@ -400,7 +425,10 @@ class Models:
             compiled = self.encoders[length]
             # Inputs in export order: token IDs, then the attention mask (its
             # tensor name does not survive conversion).
-            vectors.append([round(float(v), 6) for v in compiled([input_ids, mask])[0][0]])
+            values = [float(v) for v in compiled([input_ids, mask])[0][0]]
+            if not all(math.isfinite(v) for v in values):
+                raise RuntimeError("non-finite embedding value")
+            vectors.append([round(v, 6) for v in values])
         return vectors
 
 
@@ -429,16 +457,60 @@ def build_app(models: Models) -> web.Application:
     counters.update(reid_requests=0, rerank_requests=0, reranked_documents=0, enhanced_aligned=0,
                     detect_requests=0)
 
-    async def run(role, function, *args):
+    def _json_response(payload: Any, *, status: int = 200) -> web.Response:
+        return web.json_response(
+            payload,
+            status=status,
+            dumps=lambda value: json.dumps(value, allow_nan=False),
+        )
+
+    async def read_json_body(request: web.Request, limit: int) -> Any:
+        if request.content_length is not None and request.content_length > limit:
+            raise InputError("Request body exceeds its size limit")
+        body = bytearray()
+        async for chunk in request.content.iter_chunked(65536):
+            body.extend(chunk)
+            if len(body) > limit:
+                raise InputError("Request body exceeds its size limit")
+        return json.loads(bytes(body))
+
+    def busy_response() -> web.Response:
+        return _json_response({"error": "server_busy"}, status=503)
+
+    operations = set()
+
+    async def run_owned(request, role, function, args):
+        # The owning task, not its HTTP waiter, holds the OpenVINO lock until the
+        # non-cancellable worker thread finishes. Repeated waiter cancellation
+        # cannot release the lock early or overlap CompiledModel calls.
         async with locks[role]:
+            if request.transport is None or request.transport.is_closing():
+                return None, web.Response(status=499)
             try:
                 return await asyncio.to_thread(function, *args), None
             except InputError:
                 counters["rejected"] += 1
-                return None, web.json_response({"error": "invalid_input"}, status=400)
+                return None, _json_response({"error": "invalid_input"}, status=400)
             except Exception:  # noqa: BLE001 - content-free error, nothing logged
                 counters["failed"] += 1
-                return None, web.json_response({"error": "inference_failed"}, status=500)
+                return None, _json_response({"error": "inference_failed"}, status=500)
+
+    def completed(work):
+        operations.discard(work)
+        if not work.cancelled():
+            work.exception()  # Observe completion even after the client left.
+
+    async def run(request, role, function, *args):
+        if len(operations) >= _MAX_PENDING_REQUESTS:
+            return None, busy_response()
+        work = asyncio.create_task(run_owned(request, role, function, args))
+        operations.add(work)
+        work.add_done_callback(completed)
+        return await asyncio.shield(work)
+
+    async def drain(_app):
+        if operations:
+            await asyncio.shield(asyncio.gather(*tuple(operations), return_exceptions=True))
 
     async def read_image(request):
         if request.content_type != "multipart/form-data":
@@ -446,39 +518,42 @@ def build_app(models: Models) -> web.Application:
         reader = await request.multipart()
         jpeg = None
         while (part := await reader.next()) is not None:
-            if part.name == "image":
-                jpeg = await part.read(decode=False)
-                if len(jpeg) > _MAX_IMAGE_BYTES:
-                    raise InputError("Image too large")
+            if not isinstance(part, BodyPartReader) or part.name != "image" or jpeg is not None:
+                raise InputError("Unexpected or repeated part")
+            jpeg = await read_part(part, _MAX_IMAGE_BYTES)
         if jpeg is None or not jpeg.startswith(b"\xff\xd8\xff"):
             raise InputError("JPEG required")
         return jpeg
 
     def unavailable():
-        return web.json_response({"error": "model_not_loaded"}, status=404)
+        return _json_response({"error": "model_not_loaded"}, status=404)
 
     async def tags(request: web.Request) -> web.Response:
         counters["tag_requests"] += 1
         if models.tagger is None:
             return unavailable()
+        if len(operations) >= _MAX_PENDING_REQUESTS:
+            return busy_response()
         try:
             jpeg = await read_image(request)
-        except InputError:
+        except (ValueError, AssertionError, BadHttpMessage, RuntimeError):
             counters["rejected"] += 1
-            return web.json_response({"error": "invalid_request"}, status=400)
-        result, error = await run("tags", models.tags, jpeg)
-        return error or web.json_response({"tags": result, "model": TAG_MODEL})
+            return _json_response({"error": "invalid_request"}, status=400)
+        result, error = await run(request, "tags", models.tags, jpeg)
+        return error or _json_response({"tags": result, "model": TAG_MODEL})
 
     async def enhance(request: web.Request) -> web.Response:
         counters["enhance_requests"] += 1
         if models.enhancer is None:
             return unavailable()
+        if len(operations) >= _MAX_PENDING_REQUESTS:
+            return busy_response()
         try:
             jpeg = await read_image(request)
-        except InputError:
+        except (ValueError, AssertionError, BadHttpMessage, RuntimeError):
             counters["rejected"] += 1
-            return web.json_response({"error": "invalid_request"}, status=400)
-        result, error = await run("enhance", models.enhance, jpeg)
+            return _json_response({"error": "invalid_request"}, status=400)
+        result, error = await run(request, "enhance", models.enhance, jpeg)
         if error is not None:
             return error
         if not result:
@@ -493,21 +568,25 @@ def build_app(models: Models) -> web.Application:
         counters["reid_requests"] += 1
         if models.reid is None:
             return unavailable()
+        if len(operations) >= _MAX_PENDING_REQUESTS:
+            return busy_response()
         try:
             jpeg = await read_image(request)
-        except InputError:
+        except (ValueError, AssertionError, BadHttpMessage, RuntimeError):
             counters["rejected"] += 1
-            return web.json_response({"error": "invalid_request"}, status=400)
-        vector, error = await run("reid", models.reidentify, jpeg)
-        return error or web.json_response({"embedding": vector, "model": REID_MODEL,
-                                           "dim": len(vector)})
+            return _json_response({"error": "invalid_request"}, status=400)
+        vector, error = await run(request, "reid", models.reidentify, jpeg)
+        return error or _json_response({"embedding": vector, "model": REID_MODEL,
+                                        "dim": len(vector)})
 
     async def embeddings(request: web.Request) -> web.Response:
         counters["embedding_requests"] += 1
         if not models.encoders:
             return unavailable()
+        if len(operations) >= _MAX_PENDING_REQUESTS:
+            return busy_response()
         try:
-            body = await request.json()
+            body = await read_json_body(request, _MAX_JSON_BYTES)
             texts = body.get("input") if isinstance(body, dict) else None
             if isinstance(texts, str):
                 texts = [texts]
@@ -517,35 +596,39 @@ def build_app(models: Models) -> web.Application:
                 raise InputError("input must list 1 to 32 nonempty strings")
         except (InputError, ValueError):
             counters["rejected"] += 1
-            return web.json_response({"error": "invalid_request"}, status=400)
-        vectors, error = await run("embeddings", models.embed, texts)
+            return _json_response({"error": "invalid_request"}, status=400)
+        vectors, error = await run(request, "embeddings", models.embed, texts)
         if error is not None:
             return error
         counters["texts"] += len(texts)
-        return web.json_response({"object": "list", "model": TEXT_MODEL,
-                                  **({"revision": models.embedding_revision, "encoding": dict(TEXT_ENCODING)}
-                                     if getattr(models, "embedding_revision", None) else {}),
-                                  "data": [{"object": "embedding", "index": i, "embedding": v}
-                                           for i, v in enumerate(vectors)]})
+        return _json_response({"object": "list", "model": TEXT_MODEL,
+                               **({"revision": models.embedding_revision, "encoding": dict(TEXT_ENCODING)}
+                                  if getattr(models, "embedding_revision", None) else {}),
+                               "data": [{"object": "embedding", "index": i, "embedding": v}
+                                        for i, v in enumerate(vectors)]})
 
     async def detect(request: web.Request) -> web.Response:
         counters["detect_requests"] += 1
         if models.detector is None:
             return unavailable()
+        if len(operations) >= _MAX_PENDING_REQUESTS:
+            return busy_response()
         try:
             jpeg = await read_image(request)
-        except InputError:
+        except (ValueError, AssertionError, BadHttpMessage, RuntimeError):
             counters["rejected"] += 1
-            return web.json_response({"error": "invalid_request"}, status=400)
-        found, error = await run("detect", models.detect, jpeg)
-        return error or web.json_response({"detections": found, "model": DETECT_MODEL})
+            return _json_response({"error": "invalid_request"}, status=400)
+        found, error = await run(request, "detect", models.detect, jpeg)
+        return error or _json_response({"detections": found, "model": DETECT_MODEL})
 
     async def rerank(request: web.Request) -> web.Response:
         counters["rerank_requests"] += 1
         if not models.rerankers:
             return unavailable()
+        if len(operations) >= _MAX_PENDING_REQUESTS:
+            return busy_response()
         try:
-            body = await request.json()
+            body = await read_json_body(request, _MAX_JSON_BYTES)
             query = body.get("query") if isinstance(body, dict) else None
             documents = body.get("documents") if isinstance(body, dict) else None
             # Protect sends '' for a session without a description; it still gets a score.
@@ -555,25 +638,25 @@ def build_app(models: Models) -> web.Application:
                 raise InputError("query and 1 to 32 documents required")
         except (InputError, ValueError):
             counters["rejected"] += 1
-            return web.json_response({"error": "invalid_request"}, status=400)
-        scores, error = await run("rerank", models.rerank, query, documents)
+            return _json_response({"error": "invalid_request"}, status=400)
+        scores, error = await run(request, "rerank", models.rerank, query, documents)
         if error is not None:
             return error
         counters["reranked_documents"] += len(documents)
-        return web.json_response({"scores": scores, "model": RERANK_MODEL})
+        return _json_response({"scores": scores, "model": RERANK_MODEL})
 
     async def health(_request: web.Request) -> web.Response:
-        return web.json_response({"status": "ok", "devices": models.devices,
-                                  **({"embedding_revision": models.embedding_revision,
-                                      "embedding_encoding": dict(TEXT_ENCODING)}
-                                     if getattr(models, "embedding_revision", None) else {}),
-                                  "models": {"tags": TAG_MODEL if models.tagger else None,
-                                             "enhance": FACE_MODEL if models.enhancer else None,
-                                             "embeddings": TEXT_MODEL if models.encoders else None,
-                                             "reid": REID_MODEL if models.reid else None,
-                                             "rerank": RERANK_MODEL if models.rerankers else None,
-                                             "detect": DETECT_MODEL if models.detector else None},
-                                  **counters})
+        return _json_response({"status": "ok", "devices": models.devices,
+                               **({"embedding_revision": models.embedding_revision,
+                                   "embedding_encoding": dict(TEXT_ENCODING)}
+                                  if getattr(models, "embedding_revision", None) else {}),
+                               "models": {"tags": TAG_MODEL if models.tagger else None,
+                                          "enhance": FACE_MODEL if models.enhancer else None,
+                                          "embeddings": TEXT_MODEL if models.encoders else None,
+                                          "reid": REID_MODEL if models.reid else None,
+                                          "rerank": RERANK_MODEL if models.rerankers else None,
+                                          "detect": DETECT_MODEL if models.detector else None},
+                               **counters})
 
     app = web.Application(client_max_size=_MAX_IMAGE_BYTES + 131072)
     app.router.add_post("/v1/tags", tags)
@@ -583,6 +666,7 @@ def build_app(models: Models) -> web.Application:
     app.router.add_post("/v1/rerank", rerank)
     app.router.add_post("/v1/detect", detect)
     app.router.add_get("/healthz", health)
+    app.on_cleanup.append(drain)
     return app
 
 

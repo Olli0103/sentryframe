@@ -28,7 +28,8 @@ class Application:
                                               configured_version=config["controller"].get("protect_version"))
                                 if continuous is not None else None)
         self.worker = JobProcessor(config, self.state_dir, ssl_context=outbound,
-                                   camera_registry=self.camera_registry)
+                                   camera_registry=self.camera_registry,
+                                   continuous_controller_verified=lambda: self.device._continuous_controller_verified())
         self.credential_handler = None
         if config.get("database", {}).get("enabled") is True:
             from .database import PgCredentialRotator
@@ -114,7 +115,7 @@ class Application:
 
     async def _health(self, request):
         await self.worker.refresh_caption_budget_status()
-        return web.json_response({"service": "local-aikey", "version": "0.1.0",
+        payload = {"service": "local-aikey", "version": "0.1.0",
             "startup_configuration": self._startup_configuration,
             "host_activation_schema": "aikey-host-activation/1",
             "device": self.device.status, "worker": self.worker.status(),
@@ -122,7 +123,13 @@ class Application:
                                 else {"enabled": False}),
             "search": self.search.status, "discovery": self.discovery.status,
             "rerank": self.rerank.status if self.rerank is not None else {"enabled": False},
-            "native_compatibility": "needs_evidence"})
+            "native_compatibility": "needs_evidence"}
+        payload["device"] = {
+            key: value for key, value in payload["device"].items()
+            if key not in {"recognize_rejection_samples", "control_commands",
+                           "sync_shapes", "unlisted"}
+        }
+        return web.json_response(payload)
 
     async def stop(self):
         # Finish accepted jobs while the controller link and callbacks still work.

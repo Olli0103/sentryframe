@@ -1,7 +1,6 @@
 """Host-only cold device-state export and fresh offline restore adapter."""
 
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -52,7 +51,8 @@ def main():
                 if not isinstance(mount, dict) or not isinstance(mount.get("Source"), str):
                     raise ValueError("container_inventory_unavailable")
                 path = Path(mount["Source"]).resolve()
-                bound |= path == directory.resolve()
+                directory_path = directory.resolve()
+                bound |= path == directory_path or path in directory_path.parents
                 overlapping = path == protected or path in protected.parents or protected in path.parents
                 overlaps |= overlapping
                 if running and overlapping:
@@ -80,10 +80,15 @@ def main():
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1):
             return "rejected"
         acquire(fd)
-        if hashlib.sha256((directory / "config.json").read_bytes()).hexdigest() != data["revision"]:
+        try:
+            revision = digest(directory / "config.json", 1024 * 1024)
+        except (OSError, ValueError):
+            return "rejected"
+        if revision != data["revision"]:
             return "rejected"
         try:
             before = preflight()

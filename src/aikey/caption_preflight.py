@@ -21,7 +21,9 @@ from .worker import rollover_due
 
 _DEFAULT_LEDGER_CAP = 1024
 DAILY_CEILING = 24 * LIMIT          # 288: the most a full day of rolling hours can admit
-_NON_CAPTION = frozenset({"speechToText", "recognizeFaces", "indexKeyFrames", "indexImages", "reverify"})
+_NON_CAPTION = frozenset({"speechToText", "recognizeFaces", "indexKeyFrames", "indexImages",
+                           "reverify", "segmentVideo", "enhanceImage", "describeImage",
+                           "reidEmbed", "sessionDescribe"})
 # The report is advisory: no runtime path reads ``ready``. Each blocker is
 # labelled with when it can be cleared, so an activation review is not
 # mistaken for a deadlock. "precondition" must clear before activation;
@@ -99,7 +101,17 @@ def _abort(state: Path, config: dict, health: dict | None, budget: dict, now: fl
         for path in directory.glob("*.json") if directory.is_dir() and not directory.is_symlink() else []:
             try:
                 record = _json(path)
-                if (record.get("operation") not in _NON_CAPTION and now - record["updatedAt"] < 86400
+                operation = record.get("operation")
+                result_summary = ((record.get("result") or {}).get("result")
+                                  if isinstance(record.get("result"), dict) else None)
+                described_face = (operation == "recognizeFaces"
+                                  and isinstance(result_summary, dict)
+                                  and result_summary.get("described") == 1)
+                described_image = (operation == "describeImage"
+                                   and isinstance(result_summary, dict)
+                                   and result_summary.get("described") is True)
+                if (((operation not in _NON_CAPTION) or described_face or described_image)
+                        and now - record["updatedAt"] < 86400
                         and path.stem not in reserved):
                     unreserved += 1
             except (OSError, ValueError, KeyError, TypeError):

@@ -27,17 +27,22 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Callable, Sequence
 
 USER = DATABASE = "unifi-protect"
-_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+_MANIFEST_MAX_BYTES = 1024 * 1024
+_DUMP_MAX_BYTES = 16 * 1024 * 1024 * 1024
 _COUNTS_SQL = r"""
 select json_build_object(
   'tables', (select coalesce(json_object_agg(t.relname, t.n), '{}'::json) from (
@@ -84,8 +89,36 @@ class BackupError(RuntimeError):
     """The search index could not be backed up or its backup did not verify."""
 
 
+def _open_regular(path: Path, max_bytes: int | None = None):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise BackupError(f"Refusing to open {Path(path).name}: {exc.strerror or type(exc).__name__}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise BackupError("Backup file must be a regular file")
+        if max_bytes is not None and info.st_size > max_bytes:
+            raise BackupError("Backup file exceeds maximum allowed size")
+        return os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _read_regular_bytes(path: Path, max_bytes: int) -> bytes:
+    with _open_regular(path, max_bytes) as handle:
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise BackupError("Backup file exceeds maximum allowed size")
+    return data
+
+
 def _exec(run: Runner, container: str, args: Sequence[str], *, stdin=None, stdout=None,
           timeout: float = 600) -> subprocess.CompletedProcess:
+    if not isinstance(container, str) or not _NAME.fullmatch(container):
+        raise BackupError("invalid container name")
     command = ["container", "exec", *(["-i"] if stdin is not None else []), container, *args]
     result = run(command, stdin=stdin, stdout=stdout if stdout is not None else subprocess.PIPE,
                  stderr=subprocess.PIPE, timeout=timeout, check=False)
@@ -120,9 +153,22 @@ def valid_dump_reference(manifest_name: str, dump: object) -> bool:
         re.fullmatch(rf"\.index-v2-{match[1]}-[0-9a-f]{{32}}\.dump", dump)))
 
 
+def _read_profile(path: Path) -> dict:
+    from .startup_configuration import read_snapshot
+    raw, _ = read_snapshot(path, limit=16384)
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError("Profile must be a JSON object")
+    return value
+
+
 def backup(run: Runner, container: str, out_dir: Path, profile_path: Path | None = None) -> dict:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    out_info = out_dir.lstat()
+    if (not stat.S_ISDIR(out_info.st_mode) or out_info.st_uid != os.geteuid()
+            or out_info.st_mode & 0o077):
+        raise BackupError("Backup directory must be a private directory owned by this user")
     stamp = time.strftime("%Y%m%dT%H%M%S")
     path = out_dir / f"search-{stamp}.json"
     if os.path.lexists(path.with_suffix(".dump")):
@@ -141,12 +187,10 @@ def backup(run: Runner, container: str, out_dir: Path, profile_path: Path | None
         manifest = {"dump": dump.name, "sha256": _sha256(dump), "bytes": dump.stat().st_size,
                     "created": stamp, "counts": before}
         if profile_path is not None and Path(profile_path).is_file():
-            manifest["profile"] = json.loads(Path(profile_path).read_text())
+            manifest["profile"] = _read_profile(Path(profile_path))
             session_profile = Path(profile_path).parent/'session-search'/'search-profile.json'
-            if session_profile.exists():
-                from .startup_configuration import read_snapshot
-                raw, _ = read_snapshot(session_profile, limit=16384)
-                manifest["session_profile"] = json.loads(raw)
+            if session_profile.is_file():
+                manifest["session_profile"] = _read_profile(session_profile)
         with tempfile.NamedTemporaryFile(dir=out_dir, prefix=".incomplete-index-", mode="wb") as staged:
             staged.write((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
             staged.flush()
@@ -166,23 +210,27 @@ def backup(run: Runner, container: str, out_dir: Path, profile_path: Path | None
 
 
 def verify(run: Runner, container: str, manifest_path: Path) -> dict:
-    manifest = json.loads(Path(manifest_path).read_text())
+    manifest = json.loads(_read_regular_bytes(Path(manifest_path), _MANIFEST_MAX_BYTES).decode())
     if not isinstance(manifest, dict) or not valid_dump_reference(Path(manifest_path).name, manifest.get("dump")):
         raise BackupError("A backup manifest does not name its own dump")
     dump = Path(manifest_path).parent / manifest["dump"]
     if _sha256(dump) != manifest["sha256"]:
         raise BackupError("Dump digest does not match its manifest")
-    scratch = f"aikey_restore_check_{os.getpid()}"
+    scratch = f"aikey_restore_check_{secrets.token_hex(6)}"
     if not _NAME.match(scratch) or scratch == DATABASE:
         raise BackupError("Invalid scratch database name")
     _exec(run, container, ["createdb", "-U", USER, scratch])
     try:
-        with open(dump, "rb") as source:
+        with _open_regular(dump, _DUMP_MAX_BYTES) as source:
             _exec(run, container, ["pg_restore", "-U", USER, "-d", scratch, "--no-owner", "--exit-on-error"],
                   stdin=source)
         restored = counts(run, container, scratch)
     finally:
-        _exec(run, container, ["dropdb", "-U", USER, "--if-exists", scratch])
+        try:
+            _exec(run, container, ["dropdb", "-U", USER, "--if-exists", scratch])
+        except BackupError:
+            if sys.exc_info()[0] is None:
+                raise
     if restored != manifest["counts"]:
         raise BackupError("Restored counts differ from the manifest")
     # Record the outcome so readiness checks can tell a verified backup from
@@ -252,7 +300,7 @@ def prune(out_dir: Path, *, keep: int = 3, max_age_days: float = 30, apply: bool
     """
     if type(keep) is not int or keep < 1:
         raise BackupError("keep must be at least 1")
-    if not isinstance(max_age_days, (int, float)) or max_age_days < 1:
+    if not isinstance(max_age_days, (int, float)) or isinstance(max_age_days, bool) or not math.isfinite(max_age_days) or max_age_days < 1:
         raise BackupError("max_age_days must be at least 1")
     out_dir = Path(out_dir)
     if out_dir.is_symlink() or not out_dir.is_dir():
@@ -272,8 +320,8 @@ def prune(out_dir: Path, *, keep: int = 3, max_age_days: float = 30, apply: bool
     backups = []
     for stem in sorted(stems, reverse=True):
         try:
-            manifest = json.loads((out_dir / f"{stem}.json").read_text())
-        except ValueError as exc:
+            manifest = json.loads(_read_regular_bytes(out_dir / f"{stem}.json", _MANIFEST_MAX_BYTES).decode())
+        except (ValueError, BackupError) as exc:
             raise BackupError("A backup manifest is unreadable; review it first") from exc
         if not isinstance(manifest, dict) or not valid_dump_reference(f"{stem}.json", manifest.get("dump")):
             raise BackupError("A backup manifest does not name its own dump")
@@ -306,7 +354,7 @@ def prune(out_dir: Path, *, keep: int = 3, max_age_days: float = 30, apply: bool
 
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
-    with open(path, "rb") as handle:
+    with _open_regular(Path(path), _DUMP_MAX_BYTES) as handle:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
@@ -329,7 +377,7 @@ def main(argv: list[str] | None = None, run: Runner = subprocess.run) -> int:
     expire.add_argument("--max-age-days", type=float, default=30)
     expire.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
-    if not _NAME.match(args.container):
+    if not _NAME.fullmatch(args.container):
         parser.error("invalid container name")
     try:
         if args.command == "backup":
@@ -337,7 +385,7 @@ def main(argv: list[str] | None = None, run: Runner = subprocess.run) -> int:
             report = {"manifest": f"search-{manifest['created']}.json", "bytes": manifest["bytes"],
                       "sha256": manifest["sha256"][:12], "counts": manifest["counts"]}
         elif args.command == "schema-check":
-            report = schema_check(run, args.container, json.loads(args.profile.read_text()))
+            report = schema_check(run, args.container, _read_profile(args.profile))
             print(json.dumps(report, sort_keys=True))
             return 0 if report["compatible"] else 2
         elif args.command == "prune":

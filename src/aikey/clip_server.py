@@ -27,6 +27,10 @@ from .multipart_input import read_part
 
 
 _MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_MAX_JSON_BYTES = 64 * 1024
+_MAX_PENDING_REQUESTS = 8
+_MAX_IMAGE_SIDE = 8192
+_MAX_IMAGE_PIXELS = 40_000_000
 _MAX_REGION_BYTES = 65536
 _MAX_TEXTS = 8
 _MAX_TEXT_CHARS = 1024
@@ -58,7 +62,10 @@ def parse_regions(raw: str | None) -> list[tuple[float, float, float, float]] | 
         if (not isinstance(box, list) or len(box) != 4
                 or any(type(v) not in (int, float) for v in box)):
             raise InputError("Each region is [x1, y1, x2, y2]")
-        x1, y1, x2, y2 = (float(v) for v in box)
+        try:
+            x1, y1, x2, y2 = (float(v) for v in box)
+        except OverflowError as exc:
+            raise InputError("Regions are normalized xyxy boxes") from exc
         if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1):
             raise InputError("Regions are normalized xyxy boxes")
         regions.append((x1, y1, x2, y2))
@@ -69,14 +76,20 @@ def preprocess(picture):
     """CLIP's own preprocessing: shortest side 224 bicubic, center crop, normalize."""
     import numpy
     from PIL import Image
-    picture = picture.convert("RGB")
     width, height = picture.size
-    scale = _SIZE / min(width, height)
-    picture = picture.resize((max(_SIZE, round(width * scale)), max(_SIZE, round(height * scale))),
-                             Image.Resampling.BICUBIC)
-    width, height = picture.size
-    left, top = (width - _SIZE) // 2, (height - _SIZE) // 2
-    picture = picture.crop((left, top, left + _SIZE, top + _SIZE))
+    if width <= 0 or height <= 0:
+        raise InputError("Invalid image dimensions")
+    # Center-crop in source coordinates before resizing so extreme aspect ratios
+    # (e.g. 3840x1) allocate O(224x224) instead of hundreds of megabytes.
+    if width >= height:
+        side = float(height)
+        left = (width - side) / 2.0
+        crop_box = (left, 0.0, left + side, side)
+    else:
+        side = float(width)
+        top = (height - side) / 2.0
+        crop_box = (0.0, top, side, top + side)
+    picture = picture.convert("RGB").resize((_SIZE, _SIZE), Image.Resampling.BICUBIC, box=crop_box)
     pixels = numpy.asarray(picture, dtype=numpy.float32) / 255.0
     pixels = (pixels - numpy.array(_MEAN, dtype=numpy.float32)) / numpy.array(_STD, dtype=numpy.float32)
     return pixels.transpose(2, 0, 1)
@@ -123,6 +136,11 @@ def onnx_encoders(model_dir: str, *, threads: int = 4) -> tuple[TextEncoder, Ima
     def encode_image(jpeg, regions):
         try:
             with Image.open(io.BytesIO(jpeg)) as picture:
+                if (picture.format != "JPEG"
+                        or picture.width <= 0 or picture.height <= 0
+                        or max(picture.size) > _MAX_IMAGE_SIDE
+                        or picture.width * picture.height > _MAX_IMAGE_PIXELS):
+                    raise InputError("JPEG required")
                 picture.load()
                 width, height = picture.size
                 crops = []
@@ -131,7 +149,9 @@ def onnx_encoders(model_dir: str, *, threads: int = 4) -> tuple[TextEncoder, Ima
                            max(int(x1 * width) + 1, round(x2 * width)),
                            max(int(y1 * height) + 1, round(y2 * height)))
                     crops.append(preprocess(picture.crop(box)))
-        except (OSError, ValueError) as exc:
+        except InputError:
+            raise
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
             raise InputError("Unreadable JPEG") from exc
         batch = numpy.stack(crops).astype(numpy.float32)
         return vision.run(["image_embeds"], {"pixel_values": batch})[0].tolist()
@@ -172,6 +192,8 @@ def build_app(encode_text: TextEncoder, encode_image: ImageEncoder, *,
             work.exception()
 
     async def run(request, function, *args):
+        if len(operations) >= _MAX_PENDING_REQUESTS:
+            return None, web.json_response({"error": "server_busy"}, status=503)
         # One shared text/image model lock belongs to the actual operation,
         # never the cancellable HTTP waiter around its non-cancellable thread.
         work = asyncio.create_task(run_owned(request, function, args))
@@ -183,10 +205,22 @@ def build_app(encode_text: TextEncoder, encode_image: ImageEncoder, *,
         if operations:
             await asyncio.shield(asyncio.gather(*tuple(operations), return_exceptions=True))
 
+    async def read_json_body(request: web.Request, limit: int):
+        if request.content_length is not None and request.content_length > limit:
+            raise InputError("Request body exceeds its size limit")
+        body = bytearray()
+        async for chunk in request.content.iter_chunked(65536):
+            body.extend(chunk)
+            if len(body) > limit:
+                raise InputError("Request body exceeds its size limit")
+        return json.loads(bytes(body))
+
     async def text(request: web.Request) -> web.Response:
         counters["text_requests"] += 1
+        if len(operations) >= _MAX_PENDING_REQUESTS:
+            return web.json_response({"error": "server_busy"}, status=503)
         try:
-            body = await request.json()
+            body = await read_json_body(request, _MAX_JSON_BYTES)
             texts = body.get("texts") if isinstance(body, dict) else None
             if (not isinstance(texts, list) or not 1 <= len(texts) <= _MAX_TEXTS
                     or any(not isinstance(t, str) or not t.strip() or len(t) > _MAX_TEXT_CHARS
@@ -203,6 +237,8 @@ def build_app(encode_text: TextEncoder, encode_image: ImageEncoder, *,
 
     async def image(request: web.Request) -> web.Response:
         counters["image_requests"] += 1
+        if len(operations) >= _MAX_PENDING_REQUESTS:
+            return web.json_response({"error": "server_busy"}, status=503)
         jpeg, regions = None, None
         try:
             if request.content_type != "multipart/form-data":

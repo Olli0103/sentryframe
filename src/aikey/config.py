@@ -127,9 +127,11 @@ def initialize(config_path: Path, state_dir: Path, *, controller_host: str | Non
 
 
 def load_config(path: Path) -> dict:
+    from .startup_configuration import read_snapshot
     try:
-        config = json.loads(path.read_text())
-    except (OSError, ValueError) as exc:
+        raw, _ = read_snapshot(path, limit=1024 * 1024)
+        config = json.loads(raw)
+    except (OSError, ValueError, UnicodeError) as exc:
         raise ConfigError("Cannot read valid JSON configuration") from exc
     return validate_config(config, base=path.resolve().parent)
 
@@ -179,6 +181,8 @@ def validate_config(value: dict, *, base: Path | None = None) -> dict:
             if field in options and type(options[field]) is not bool:
                 raise ConfigError(f"{section}.{field} must be a JSON boolean")
     runtime, device, controller = config["runtime"], config["device"], config["controller"]
+    if "feature_flags" in device and not isinstance(device["feature_flags"], dict):
+        raise ConfigError("device.feature_flags must be a JSON object")
     if "diagnostic_command_fingerprints_until" in device:
         until = device["diagnostic_command_fingerprints_until"]
         if (type(until) is not int or until <= 0
@@ -189,6 +193,11 @@ def validate_config(value: dict, *, base: Path | None = None) -> dict:
         duration = config["worker"]["max_video_duration_ms"]
         if type(duration) is not int or duration <= 0:
             raise ConfigError("worker.max_video_duration_ms must be a positive integer")
+    if "ffmpeg_path" in config["worker"]:
+        ffmpeg_path = config["worker"]["ffmpeg_path"]
+        if (not isinstance(ffmpeg_path, str) or not ffmpeg_path or len(ffmpeg_path) > 1024
+                or not ffmpeg_path.isprintable() or not Path(ffmpeg_path).is_absolute()):
+            raise ConfigError("worker.ffmpeg_path must be a bounded absolute path")
     if "test_scope" in config["worker"] or "test_scopes" in config["worker"]:
         from .worker import WorkerError, configured_test_scopes
         try:
@@ -286,7 +295,7 @@ def validate_config(value: dict, *, base: Path | None = None) -> dict:
             raise ConfigError(f"device.{key} must be nonempty")
     factory_until = validate_factory_enrollment_deadline(device.get("factory_enrollment_until", 0))
     host = controller.get("host", "")
-    if not isinstance(host, str) or any(c in host for c in "/?#@\r\n "):
+    if not isinstance(host, str) or any(c in "/?#@\\ " or ord(c) < 32 for c in host):
         raise ConfigError("controller.host must be a hostname or IP, without scheme or path")
     if type(controller.get("verify_hostname", True)) is not bool:
         raise ConfigError("controller.verify_hostname must be a boolean")
@@ -298,8 +307,8 @@ def validate_config(value: dict, *, base: Path | None = None) -> dict:
         if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", fingerprint.replace(":", "")):
             raise ConfigError("Device-service control or active factory enrollment requires an explicit controller SHA-256 pin")
     if not controller.get("verify_hostname", True):
-        pin = controller.get("expected_fingerprint", "").replace(":", "")
-        if not re.fullmatch(r"[0-9a-fA-F]{64}", pin):
+        pin = controller.get("expected_fingerprint", "")
+        if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", pin.replace(":", "")):
             raise ConfigError("Disabling hostname checks requires an explicit controller SHA-256 pin")
     # Protect serves its search WebSocket port with its own certificate (7.3.x:
     # CN=unifi.local on 7443, CN=localhost on 7442), so it may carry its own trust.
@@ -328,7 +337,10 @@ def validate_config(value: dict, *, base: Path | None = None) -> dict:
             raise ConfigError("Lab controller must be loopback")
     base = base or Path.cwd()
     if controller.get("search_ca_file"):
-        controller["search_ca_file"] = str((base or Path.cwd()) / Path(controller["search_ca_file"]).expanduser())
+        raw = controller["search_ca_file"]
+        if not isinstance(raw, str):
+            raise ConfigError("search_ca_file must be a file path")
+        controller["search_ca_file"] = str((base / Path(raw).expanduser()).resolve())
     for section, key in ((runtime, "state_dir"), (device, "management_password_file"),
                          (controller, "ca_file")):
         raw = section.get(key)
@@ -346,18 +358,31 @@ def validate_config(value: dict, *, base: Path | None = None) -> dict:
                          (config["embeddings"], "bearer_token_file"),
                          (speech or {}, "api_key_file")):
         if section.get(key):
+            if not isinstance(section[key], str):
+                raise ConfigError(f"{key} must be a file path")
             p = (base / Path(section[key]).expanduser()).resolve()
             section[key] = str(p)
+    if config["embeddings"].get("bearer_token"):
+        raise ConfigError("Use embeddings.bearer_token_file instead of an inline bearer token")
     database = config.get("database", {})
     if not isinstance(database, dict):
         raise ConfigError("database must be a configuration object")
+    if database.get("password"):
+        raise ConfigError("Use database.password_file instead of an inline password")
     for section, key in ((database, "password_file"), (database, "sslrootcert"),
                          (config["embeddings"], "model_path")):
         if section.get(key):
+            if not isinstance(section[key], str):
+                raise ConfigError(f"{key} must be a file path")
             section[key] = str((base / Path(section[key]).expanduser()).resolve())
     for section in (config["inference"], config["embeddings"]):
         if "base_url" in section:
-            u = urlsplit(section["base_url"])
+            if not isinstance(section["base_url"], str):
+                raise ConfigError("Inference/embedding URLs must be HTTP(S), without credentials")
+            try:
+                u = urlsplit(section["base_url"])
+            except ValueError:
+                raise ConfigError("Inference/embedding URLs must be HTTP(S), without credentials") from None
             if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password:
                 raise ConfigError("Inference/embedding URLs must be HTTP(S), without credentials")
     if config["inference"].get("provider", "openai-compatible") not in {
@@ -391,6 +416,8 @@ def validate_config(value: dict, *, base: Path | None = None) -> dict:
         if nl_parser.get("api_key"):
             raise ConfigError("Use search.nl_parser.api_key_file instead of an inline API key")
         if nl_parser.get("api_key_file"):
+            if not isinstance(nl_parser["api_key_file"], str):
+                raise ConfigError("search.nl_parser.api_key_file must be a file path")
             nl_parser["api_key_file"] = str((base / Path(nl_parser["api_key_file"]).expanduser()).resolve())
         from .search import EmbeddingError as _NLParserError, validate_nl_parser_config
         try:
@@ -418,8 +445,12 @@ def validate_config(value: dict, *, base: Path | None = None) -> dict:
             and backend == "disabled"):
         raise ConfigError("Enabled e5-session-v1 search requires a real embedding backend")
     from .deep_mode import DeepModeError, validate_config as validate_deep_config
-    from .faces import checked_match_policy, policy_options
-    checked_match_policy(**policy_options(config))
+    from .person_reid import PersonReIDError, validate_config as validate_person_reid_config
+    from .faces import FaceStoreError, checked_match_policy, policy_options
+    try:
+        checked_match_policy(**policy_options(config))
+    except FaceStoreError as exc:
+        raise ConfigError(str(exc)) from None
     from .face_policy import FacePolicyError, recognition_policy, enhancement_policy
     try:
         # Check the existing runtime contracts without constructing a worker,
@@ -427,7 +458,9 @@ def validate_config(value: dict, *, base: Path | None = None) -> dict:
         recognition_policy(config.get("face_recognition"))
         enhancement_policy(config.get("face_enhancement"))
         validate_deep_config(config.get("deep_understanding"))
-    except (FacePolicyError, DeepModeError) as exc:
+        if config.get("person_reid") is not None:
+            config["person_reid"] = validate_person_reid_config(config.get("person_reid"))
+    except (FacePolicyError, DeepModeError, PersonReIDError) as exc:
         raise ConfigError(str(exc)) from None
     config["controller_origins"] = []
     if host:

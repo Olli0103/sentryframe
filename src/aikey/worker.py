@@ -22,6 +22,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import ssl
 import stat
 import tempfile
@@ -44,14 +45,15 @@ from .provider_network import ProviderConnector
 from .speech import SpeechError, validate_speech_config
 from .faces import FaceStore, FaceStoreError
 from .protocol import _json_object
-from . import clip, deep_mode
+from . import clip, deep_mode, person_reid
 
 
 _LOCAL_INDEX_OPERATIONS = frozenset({"indexImages", "indexKeyFrames"})
 # Work that never spends a caption permit: local models only. An audio
 # thumbnail (describeImage) is described only by an unmetered local model.
 _LOCAL_OPERATIONS = frozenset({"speechToText", "recognizeFaces", "indexKeyFrames", "indexImages",
-                               "reverify", "describeImage", "reidEmbed", "sessionDescribe"})
+                               "reverify", "describeImage", "reidEmbed", "sessionDescribe",
+                               "segmentVideo", "enhanceImage"})
 _INDEX_IMAGES_BUDGET_S = 600
 
 # Only the owning worker task can annotate its private diagnostic job. This
@@ -115,9 +117,15 @@ def _native_face_cameras(state_root) -> frozenset:
     """
     try:
         path = Path(state_root) / "camera-inventory.json"
-        if path.stat().st_size > 2 * 1024 * 1024:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as handle:
+            meta = os.fstat(handle.fileno())
+            if not stat.S_ISREG(meta.st_mode) or not 0 < meta.st_size <= 2 * 1024 * 1024:
+                return frozenset()
+            raw = handle.read(2 * 1024 * 1024 + 1)
+        if len(raw) > 2 * 1024 * 1024:
             return frozenset()
-        value = json.loads(path.read_text())
+        value = json.loads(raw)
     except (OSError, ValueError):
         return frozenset()
     cameras = value.get("cameras") if isinstance(value, dict) else value
@@ -228,6 +236,8 @@ _CALLBACK_TASK = re.compile(r"^/internal/aiprocessors/descriptions/([A-Za-z0-9_-
 _CALLBACK_UPLOAD = re.compile(r"^/internal/camera-upload/[A-Za-z0-9_-]+$")
 _LEGACY_CALLBACK = "/internal/aiprocessors/recognize-anything"
 _TAG_TIMEOUT_S = 20
+_FFMPEG_TIMEOUT_S = 60
+_SPEECH_LANE_CAP = 1
 _SPEECH_CALLBACK = "/internal/aiprocessors/speech-to-text"
 _REVERIFICATION_CALLBACK = "/internal/aiprocessors/reverification"
 _ENHANCED_CALLBACK = "/internal/aiprocessors/image/enhanced"
@@ -282,6 +292,14 @@ _QUEUE_PRIORITY = {
 # The player's summary (on_demand) is urgent and bypasses it.
 _CAPTION_LANE_OPERATIONS = frozenset({"recognizeKeyFrames", "describe", "describeImage",
                                       "sessionDescribe"})
+
+
+def _is_caption_job(operation: str, payload: dict | None = None) -> bool:
+    """Whether a job waits for the vision model and belongs in the caption lane."""
+    body = payload if isinstance(payload, dict) else {}
+    if operation in _CAPTION_LANE_OPERATIONS:
+        return operation != "describeImage" or body.get("_describe") is True
+    return operation == "recognizeFaces" and body.get("_caption") is True
 
 
 class _PriorityGate:
@@ -510,6 +528,28 @@ def _with_interval(url, start, end):
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, ""))
 
 
+def _select_face_window(chosen_timestamps, start, end, window_ms):
+    """Select one bounded export window covering the most face timestamps."""
+    best = None
+    for anchor in sorted(set(chosen_timestamps)):
+        window_start = max(start, min(anchor, end - window_ms))
+        window_end = min(end, window_start + window_ms)
+        covered = [ts for ts in chosen_timestamps if window_start <= ts <= window_end]
+        count = len(covered)
+        score = (count, -window_start)
+        if best is None or score > best[0]:
+            best = (score, window_start, window_end, covered)
+    _, window_start, window_end, covered = best
+    if covered:
+        first, last = min(covered), max(covered)
+        slack = max(0, window_ms - (last - first))
+        centered_start = max(start, min(first - slack // 2, end - window_ms))
+        centered_end = min(end, centered_start + window_ms)
+        if centered_start <= first and last <= centered_end:
+            return centered_start, centered_end
+    return window_start, window_end
+
+
 def _mp4_export_interval(url):
     """Return ``(start, end)`` when *url* is an MP4 export with unique start/end."""
     parsed = urlsplit(url)
@@ -632,8 +672,9 @@ class JobProcessor:
     """
 
     def __init__(self, config: dict, state_dir: Path, ssl_context: ssl.SSLContext | None = None,
-                 camera_registry=None):
+                 camera_registry=None, continuous_controller_verified=None):
         self._last_caption_model = {"observation": "not_observed", "model": None}
+        self._continuous_controller_verified = continuous_controller_verified
         self.config = config
         self.options = config.get("worker", {})
         self.lab = config.get("runtime", {}).get("mode") == "lab"
@@ -744,6 +785,8 @@ class JobProcessor:
         self._check_inference_config()
         self.speech, self.speech_cameras = None, frozenset()
         self.max_audio_ms = self._positive("max_audio_ms", 120000)
+        if self.max_audio_ms > SPEECH_EXPORT_MAX_MS:
+            raise WorkerError(f"worker.max_audio_ms must be at most {SPEECH_EXPORT_MAX_MS}")
         # Opt-in cameras whose own speech events are not capped by an AI Port
         # (a G6 on its native microphone): a longer export is transcribed up
         # to max_audio_ms instead of refused. Every other camera keeps the
@@ -778,6 +821,11 @@ class JobProcessor:
                               if gate is not None and self.concurrency > 1 else None)
         self._caption_active = 0
         self._caption_waiting: list[tuple[int, int, _Job]] = []
+        self._speech_lane = _SPEECH_LANE_CAP if self.concurrency > 1 else None
+        self._speech_active = 0
+        self._speech_waiting: list[tuple[int, int, _Job]] = []
+        self._idle_event = asyncio.Event()
+        self._idle_event.set()
         # A restart lets queued and running jobs finish for this long first;
         # continuous captions keep jobs in flight, so there is rarely an idle gap.
         self.drain_s = min(self._positive("drain_s", 90), 600)
@@ -788,6 +836,13 @@ class JobProcessor:
             self.deep = deep_mode.validate_config(self.config.get("deep_understanding"))
         except deep_mode.DeepModeError as exc:
             raise WorkerError(str(exc)) from exc
+        try:
+            self.person_reid = person_reid.validate_config(self.config.get("person_reid"))
+        except person_reid.PersonReIDError as exc:
+            raise WorkerError(str(exc)) from exc
+        self.person_reid_counts = {"embeddings": 0, "embedding_failures": 0,
+                                   "segments": 0, "segment_failures": 0}
+        self._person_reid_model: str | None = None
         # Deep-mode work; counts only, no identifiers or text.
         self.deep_counts = {"embed_tasks": 0, "crops_embedded": 0, "crops_failed": 0,
                             "describe_tasks": 0, "described": 0, "labels": 0, "export_windows": 0}
@@ -822,15 +877,19 @@ class JobProcessor:
     def _face_config(self, value, state_root):
         """Local-only face recognition for explicitly listed cameras (#20)."""
         from .face_policy import FacePolicyError, recognition_policy
-        from .faces import policy_options
+        from .faces import FaceStoreError, policy_options
         try:
             checked = recognition_policy(value)
         except FacePolicyError as exc:
             raise WorkerError(str(exc)) from exc
         if checked is None:
             return None
+        try:
+            store = FaceStore(state_root, **policy_options(self.config))
+        except FaceStoreError as exc:
+            raise WorkerError(str(exc)) from exc
         return {"url": checked["server"] + "/v1/faces", "cameras": frozenset(checked["camera_ids"]),
-                "max_faces": checked["max_faces"], "store": FaceStore(state_root, **policy_options(self.config)),
+                "max_faces": checked["max_faces"], "store": store,
                 "native": (_native_face_cameras(state_root)
                            if checked["native_face_cameras"] == "skip" else frozenset()),
                 "counts": {"skipped_native_face_camera": 0, "processed": 0}}
@@ -1047,7 +1106,32 @@ class JobProcessor:
                     intake["last_gap_seconds"],
                     intake["max_gap_seconds"],
                 )
+            await asyncio.to_thread(self._sweep_stale_media_temps)
             self._tasks = [asyncio.create_task(self._consume()) for _ in range(self.concurrency)]
+
+    def _sweep_stale_media_temps(self):
+        """Remove media temp directories left by an earlier hard crash.
+
+        Only this process owns the worker state while start() runs; names with
+        these fixed prefixes are internal TemporaryDirectory instances.
+        """
+        try:
+            with os.scandir(self.state_dir) as entries:
+                for entry in entries:
+                    if not (entry.name.startswith(AUDIO_TEMP_PREFIX)
+                            or entry.name.startswith("aikey-video-")):
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                        meta = entry.stat(follow_symlinks=False)
+                        if meta.st_uid != os.geteuid():
+                            continue
+                        shutil.rmtree(entry.path, ignore_errors=True)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
 
     def _url(self, value, purpose):
         value = _string(value, f"{purpose} URL")
@@ -1104,6 +1188,7 @@ class JobProcessor:
                 and (command["payload"].get("postVLM") is not True
                      or (command["payload"].get("camera") not in self._scopes_by_camera
                          and not (self.continuous
+                                  and self._controller_verified()
                                   and self.camera_registry.allows(command["payload"].get("camera")))))):
             # Only postVLM tasks ask for a caption. Index-only key-moment tasks of
             # a camera that also has a caption scope still go to local CLIP (#1);
@@ -1116,6 +1201,8 @@ class JobProcessor:
                 raise WorkerError("Unsupported RequestAI targetUri")
             return self._normalize_reverification(command)
         target = command.get("targetUri")
+        if self.person_reid is not None and target == person_reid.SEGMENT_TARGET:
+            return self._normalize_segment_video(command)
         if self.deep is not None and target == deep_mode.EMBED_TARGET:
             return self._normalize_reid_embed(command)
         if (self.deep is not None and target == deep_mode.DESCRIBE_TARGET
@@ -1171,6 +1258,8 @@ class JobProcessor:
                 raise WorkerError("Description callbacks require a task or legacy RAM route")
         self._validate_test_scope(operation, body, media)
         if self.continuous:
+            if not self._controller_verified():
+                raise WorkerError("Controller version is not verified for continuous captions")
             if (self.camera_registry is None
                     or not self.camera_registry.allows(body["cameraId"])):
                 raise WorkerError("On-demand summary camera is not in the caption scope")
@@ -1271,7 +1360,8 @@ class JobProcessor:
         body = json.loads(_json(body))
         camera_id = body.get("camera")
         scope = self._scopes_by_camera.get(camera_id) if isinstance(camera_id, str) else None
-        allowed = (self.camera_registry.allows(camera_id) if self.continuous
+        allowed = (self._controller_verified() and self.camera_registry.allows(camera_id)
+                   if self.continuous
                    else scope is not None and scope.get("kind") == "recognizeKeyFrames")
         if (not allowed or not isinstance(body["event"], str)
                 or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", body["event"])
@@ -1305,10 +1395,18 @@ class JobProcessor:
             window_ms = min(self.max_video_duration_ms, _DESCRIBE_EXPORT_SPAN_MS)
             window_end = min(body['end'], anchor + max(1, window_ms // 2))
             window_start = max(body['start'], window_end - window_ms)
-            body['_caption_window'] = [window_start, window_end]
             if '_index' in body:
-                body['_index'] = [target for target in body['_index']
-                                  if window_start <= target[1] <= window_end]
+                original_index = body['_index']
+                filtered = [target for target in original_index
+                            if window_start <= target[1] <= window_end]
+                if original_index and not filtered:
+                    anchor = min(target[1] for target in original_index)
+                    window_end = min(body['end'], anchor + max(1, window_ms // 2))
+                    window_start = max(body['start'], window_end - window_ms)
+                    filtered = [target for target in original_index
+                                if window_start <= target[1] <= window_end]
+                body['_index'] = filtered
+            body['_caption_window'] = [window_start, window_end]
             media = [(kind, _with_interval(url, window_start, window_end))
                      for kind, url in media]
         normalized = {"operation": "recognizeKeyFrames", "payload": body,
@@ -1433,6 +1531,63 @@ class JobProcessor:
         # 10 minutes (1 Oct).
         return min(self.timeout_s, 170)
 
+    def _normalize_segment_video(self, command):
+        """``:7445/segment-video``: basic-mode person segmentation + ReID embedding."""
+        body = command.get("payload")
+        expected_keys = {"cameraId", "timestamp", "videoUrl", "includeReidEmbedding"}
+        if (set(command) - {"targetUri", "timeoutMs", "resUrl", "payload"}
+                or not isinstance(body, dict) or set(body) != expected_keys):
+            raise WorkerError("Unsupported segment-video payload")
+        camera_id = _string(body.get("cameraId"), "cameraId")
+        timestamp = body.get("timestamp")
+        if type(timestamp) is not int or not 0 <= timestamp <= (2 ** 53 - 1):
+            raise WorkerError("timestamp must be nonnegative milliseconds")
+        if body.get("includeReidEmbedding") is not True:
+            raise WorkerError("segment-video requires includeReidEmbedding true")
+        callback = self._url(command.get("resUrl"), "callback")
+        callback_path = urlsplit(callback).path
+        if not _CALLBACK_UPLOAD.fullmatch(callback_path):
+            raise WorkerError("Segment-video callbacks must use the controller upload route")
+        timeout_ms = command.get("timeoutMs", self.timeout_s * 1000)
+        if type(timeout_ms) is not int or timeout_ms <= 0:
+            raise WorkerError("timeoutMs must be a positive integer")
+        budget = min(self.timeout_s, timeout_ms / 1000)
+        video_url = self._url(body.get("videoUrl"), "media")
+        parsed = urlsplit(video_url)
+        if parsed.path != "/internal/aiprocessors/video/export":
+            raise WorkerError("Unsupported segment-video export route")
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        allowed = {"camera", "channel", "type", "mute", "format", "start", "end", "createEvent"}
+        keys = [key for key, _ in pairs]
+        if (len(keys) != len(set(keys)) or not set(keys) <= allowed
+                or set(keys) != allowed
+                or any(not val for _, val in pairs)):
+            raise WorkerError("Unsupported segment-video export query")
+        query = dict(pairs)
+        if (query["camera"] != camera_id or query["channel"] != "0"
+                or query["type"] != "rotating" or query["mute"] != "true"
+                or query["createEvent"] != "false" or query["format"] not in {"ubv", "mp4"}):
+            raise WorkerError("Unsupported segment-video export parameters")
+        try:
+            start, end = int(query["start"]), int(query["end"])
+        except ValueError as exc:
+            raise WorkerError("Invalid segment-video export interval") from exc
+        if not (0 <= start <= timestamp <= end and end - start <= 30000):
+            raise WorkerError("Segment-video export interval is out of bounds")
+        adapted_url = self._mp4_export_url(video_url)
+        adapted_query = dict(parse_qsl(urlsplit(adapted_url).query, keep_blank_values=True))
+        if adapted_query.get("format") != "mp4":
+            raise WorkerError("Segment-video requires MP4 export adaptation")
+        payload = {"cameraId": camera_id, "timestamp": timestamp,
+                   "videoUrl": adapted_url, "includeReidEmbedding": True}
+        media = [("video", adapted_url)]
+        normalized = {"operation": "segmentVideo", "payload": payload, "callback": callback,
+                      "callbackKind": "segment_video", "media": media}
+        fingerprint = hashlib.sha256(_json(normalized)).hexdigest()
+        job_id = hashlib.sha256(f"segment:{callback_path}".encode()).hexdigest()
+        return (job_id, fingerprint, "segmentVideo", payload, callback, "segment_video",
+                media, budget)
+
     def _normalize_reid_embed(self, command):
         """``:7445/generate-embeddings``: one re-ID vector per person crop."""
         try:
@@ -1477,6 +1632,11 @@ class JobProcessor:
 
     def _tag_server(self):
         return (self.find_anything or {}).get("tag_server")
+
+    def _controller_verified(self) -> bool:
+        if self._continuous_controller_verified is None:
+            return True
+        return bool(self._continuous_controller_verified())
 
     def _describes_locally(self):
         return self.continuous and self.caption_budget is None
@@ -1695,7 +1855,8 @@ class JobProcessor:
             # The model-server session: never the controller session with the
             # device TLS identity and controller pin (#3).
             async with self._inference_session.post(self.enhance["url"], data=form,
-                                                    allow_redirects=False) as response:
+                                                    allow_redirects=False,
+                                                    timeout=aiohttp.ClientTimeout(total=_TAG_TIMEOUT_S)) as response:
                 if response.status == 200:
                     enhanced = await self._read_response(response, self.max_bytes)
                 elif response.status != 204:
@@ -1795,12 +1956,13 @@ class JobProcessor:
         return callback, [("video", self._mp4_export_url(original_media))]
 
     def _normalize_faces(self, command):
-        """A recognition task with faceMeta, answered only by local face processing.
+        """A recognition task with faceMeta or personMeta.
 
         Protect 7.3.60 adds faceMeta when the camera is in the AI Key's
         faceRecognitionSettings and saves a ``face`` multipart part of the RAM
-        callback (saveFaceRecognition). No frame or crop goes to the vision
-        provider; captions for the same task are not produced here.
+        callback (saveFaceRecognition). Face crops stay local; continuous
+        ``postVLM: true`` tasks send full frames to the vision provider and
+        include the description in the existing ``ram`` callback part.
         """
         body = command["payload"]
         required = {"reqUrl", "resUrl", "ramType", "camera", "event", "channel", "start", "end",
@@ -1816,9 +1978,20 @@ class JobProcessor:
                 or body["type"] != "rotating" or body["mute"] is not True
                 or body["format"] not in {"ubv", "mp4"} or body["createEvent"] is not False
                 or any(type(body[key]) is not int for key in ("start", "end"))
-                or not 0 <= body["start"] < body["end"] <= 2 ** 53 - 1
-                or body["end"] - body["start"] > self.max_video_duration_ms):
+                or not 0 <= body["start"] < body["end"] <= 2 ** 53 - 1):
             raise WorkerError("recognizeKeyFrames is limited to captioned, muted target-camera video")
+        source_span = (max(self.max_video_duration_ms, _BASIC_CAPTION_SOURCE_SPAN_MS)
+                       if self.continuous else self.max_video_duration_ms)
+        if body["end"] - body["start"] > source_span:
+            raise WorkerError("recognizeKeyFrames video exceeds configured duration bound")
+        will_caption = (self.continuous and body.get("postVLM") is True
+                        and self._controller_verified()
+                        and self.camera_registry.allows(body["camera"]))
+        moments = body["keyMoments"]
+        if will_caption and (not isinstance(moments, list) or not 1 <= len(moments) <= 128
+                             or any(type(value) is not int or not body["start"] <= value <= body["end"]
+                                    for value in moments)):
+            raise WorkerError("recognizeKeyFrames requires at most 128 integer timestamps inside the video")
         # Face regions come from faceMeta. Without them, Protect sends person
         # regions (personMeta, 26 Sep Camera J) and the Key finds the face in
         # each person and links it to that person's tracker.
@@ -1838,6 +2011,21 @@ class JobProcessor:
         if not chosen:
             raise WorkerError("faceMeta has no regions inside the export")
         callback, media = self._recognize_media(body)
+        window = None
+        if body["end"] - body["start"] > self.max_video_duration_ms:
+            # Validate the complete original export and every region before
+            # deriving one bounded window. Retain the original input in the
+            # fingerprint so changing a discarded region still conflicts.
+            window_ms = min(self.max_video_duration_ms, _DESCRIBE_EXPORT_SPAN_MS)
+            window_start, window_end = _select_face_window(
+                [ts for ts, _, _ in chosen.values()], body["start"], body["end"], window_ms)
+            window = [window_start, window_end]
+            chosen = {tracker: value for tracker, value in chosen.items()
+                      if window_start <= value[0] <= window_end}
+            body["_face_window"] = window
+            media = [(kind, _with_interval(url, window_start, window_end))
+                     for kind, url in media]
+        chosen_timestamps = [ts for ts, _, _ in chosen.values()]
         faces = sorted(chosen.items(), key=lambda item: -item[1][2])[:self.faces["max_faces"]]
         body["_faces"] = [[_PERSON_FACE_OFFSET + tracker if linked else tracker, ts, coord,
                            tracker if linked else None]
@@ -1849,18 +2037,35 @@ class JobProcessor:
             # (26 Sep: 65 AI Key faces in 65 singleton groups). Answer the task
             # with no faces and fetch no video (#20).
             body["_faces"] = []
-            self.faces["counts"]["skipped_native_face_camera"] += 1
         if body["camera"] in self.index_cameras:
             # The same task is the camera's only key-moment task: without its
             # search tags a face camera never gets Find Anything rows (G6, #1).
             # They go in the ram part of the same callback (saveEventTagging).
-            body["_index"] = self._index_targets(body)
+            targets = self._index_targets(body)
+            if window is not None:
+                targets = [target for target in targets if window[0] <= target[1] <= window[1]]
+            body["_index"] = targets
         normalized = {"operation": "recognizeFaces", "payload": body, "callback": callback,
                       "callbackKind": "face", "media": media}
         fingerprint = hashlib.sha256(_json(normalized)).hexdigest()
+        if will_caption:
+            caption_moments = sorted(set(moments))
+            if window is not None:
+                caption_moments = [ts for ts in caption_moments if window[0] <= ts <= window[1]]
+            if not caption_moments:
+                fallback = set(chosen_timestamps)
+                fallback.update(target[1] for target in body.get("_index", []))
+                if window is not None:
+                    fallback = {ts for ts in fallback if window[0] <= ts <= window[1]}
+                caption_moments = sorted(fallback)
+            if caption_moments:
+                body["_caption"] = True
+                body["_caption_moments"] = caption_moments
         job_id = self._operation_job_id("recognizeFaces", body, fingerprint)
+        timeout = (min(self.timeout_s, max(60, self.caption_timeout_s))
+                   if body.get("_caption") is True else min(self.timeout_s, 60))
         return (job_id, fingerprint, "recognizeFaces", body, callback, "face",
-                media, min(self.timeout_s, 60))
+                media, timeout)
 
     def _read_scope_reservation(self, scope=None):
         if scope is None:
@@ -2001,9 +2206,13 @@ class JobProcessor:
 
     def _admit_current(self, normalized, deadline):
         job_id, fingerprint, operation, body, callback, kind, media, budget = normalized
-        if (self.continuous and operation not in _LOCAL_OPERATIONS
-                and not self.camera_registry.allows(body.get("camera", body.get("cameraId")))):
-            raise WorkerError("Camera inventory changed before admission")
+        captions_job = (operation not in _LOCAL_OPERATIONS
+                        or (operation == "recognizeFaces" and body.get("_caption") is True))
+        if self.continuous and captions_job:
+            if not self._controller_verified():
+                raise WorkerError("Controller version is not verified for continuous captions")
+            if not self.camera_registry.allows(body.get("camera", body.get("cameraId"))):
+                raise WorkerError("Camera inventory changed before admission")
         previous = self._existing_job(normalized)
         if previous is not None:
             return previous
@@ -2012,7 +2221,9 @@ class JobProcessor:
             raise WorkerError("Worker journal is full; archive reviewed entries")
         if self._draining or self._stopping:
             raise WorkerError("Worker has stopped")
-        if self._queue.full() or self._queue.qsize() + len(self._caption_waiting) >= self._queue.maxsize:
+        if (self._queue.full()
+                or self._queue.qsize() + len(self._caption_waiting) + len(self._speech_waiting)
+                >= self._queue.maxsize):
             raise WorkerError("Worker queue is full")
         if time.monotonic() >= deadline:
             raise WorkerError("Worker admission timed out")
@@ -2022,7 +2233,7 @@ class JobProcessor:
                    deadline, future, admitted=time.monotonic())
         try:
             self._reserve_test_scope(job)
-            if self.caption_budget is not None and operation not in _LOCAL_OPERATIONS:
+            if self.caption_budget is not None and captions_job:
                 try:
                     receipt = self.caption_budget.reserve(job_id, fingerprint, body.get("camera", body.get("cameraId")),
                                                           self.camera_registry.allowed_ids)
@@ -2037,8 +2248,8 @@ class JobProcessor:
                 if not receipt.new:
                     raise WorkerError("Caption reservation exists without completed job")
                 self.captions["admitted"] += 1
-            self._queue.put_nowait((_QUEUE_PRIORITY.get(job.operation, 1),
-                                    next(self._sequence), job))
+            priority = 1 if _is_caption_job(job.operation, job.payload) else _QUEUE_PRIORITY.get(job.operation, 1)
+            self._queue.put_nowait((priority, next(self._sequence), job))
         except asyncio.QueueFull as exc:
             future.cancel()
             raise WorkerError("Worker queue is full") from exc
@@ -2046,6 +2257,7 @@ class JobProcessor:
             future.cancel()
             raise
         self._pending[job_id] = job
+        self._idle_event.clear()
         return job, False
 
     async def _admit(self, command):
@@ -2085,9 +2297,13 @@ class JobProcessor:
     async def _admit_normalized(self, normalized):
         await self.start()
         job_id, fingerprint, operation, body, callback, kind, media, budget = normalized
-        if (self.continuous and operation not in _LOCAL_OPERATIONS
-                and not self.camera_registry.allows(body.get("camera", body.get("cameraId")))):
-            raise WorkerError("Camera inventory changed before admission")
+        captions_job = (operation not in _LOCAL_OPERATIONS
+                        or (operation == "recognizeFaces" and body.get("_caption") is True))
+        if self.continuous and captions_job:
+            if not self._controller_verified():
+                raise WorkerError("Controller version is not verified for continuous captions")
+            if not self.camera_registry.allows(body.get("camera", body.get("cameraId"))):
+                raise WorkerError("Camera inventory changed before admission")
         previous = self._existing_job(normalized)
         if previous is not None:
             return previous
@@ -2130,7 +2346,8 @@ class JobProcessor:
         return await asyncio.shield(job.future)
 
     async def wait_for_idle(self):
-        await self._queue.join()
+        while self._pending:
+            await self._idle_event.wait()
 
     def get_status(self, job_id):
         if job_id in self._pending:
@@ -2143,7 +2360,7 @@ class JobProcessor:
             await self._caption_budget_health.refresh()
 
     def status(self):
-        queued = self._queue.qsize()
+        queued = self._queue.qsize() + len(self._caption_waiting) + len(self._speech_waiting)
         return {"queued": queued, "active": max(0, len(self._pending) - queued),
                 "pending": len(self._pending), "capacity": self._queue.maxsize,
                 "ledger": len(self._history), "retroactive": dict(self.retroactive),
@@ -2153,6 +2370,7 @@ class JobProcessor:
                 "model_work_fence": self._model_work_fence.status(),
                 "intake": self.intake.status(),
                 "speech": dict(self.speech_counts),
+                "person_reid": dict(self.person_reid_counts),
                 "media_window": dict(self.media_window_counts),
                 "last_caption_model": dict(self._last_caption_model),
                 "caption_policy": {"mode": self._caption_policy_mode,
@@ -2185,13 +2403,26 @@ class JobProcessor:
             entry = await self._queue.get()
             try:
                 job = entry[-1]
-                if self._caption_lane is not None and job.operation in _CAPTION_LANE_OPERATIONS:
+                if self._speech_lane is not None and job.operation == "speechToText":
+                    heapq.heappush(self._speech_waiting, entry)
+                    await self._run_speech_lane()
+                elif self._caption_lane is not None and _is_caption_job(job.operation, job.payload):
                     heapq.heappush(self._caption_waiting, entry)
                     await self._run_caption_lane()
                 else:
                     await self._run_job(job)
             finally:
                 self._queue.task_done()
+
+    async def _run_speech_lane(self):
+        """Bound how many speech jobs hold worker slots while Whisper serializes."""
+        while self._speech_waiting and self._speech_active < self._speech_lane:
+            *_, job = heapq.heappop(self._speech_waiting)
+            self._speech_active += 1
+            try:
+                await self._run_job(job)
+            finally:
+                self._speech_active -= 1
 
     async def _run_caption_lane(self):
         """Run waiting captions while the lane has room; otherwise leave them waiting."""
@@ -2261,8 +2492,10 @@ class JobProcessor:
                     and job.operation == "on_demand" and self.callback_mode == "enabled"
                     and job.deadline > time.monotonic()):
                 try:
+                    callback_error = (message if isinstance(exc, (WorkerError, TimeoutError))
+                                      else "Job failed")
                     async with asyncio.timeout(job.deadline - time.monotonic()):
-                        result = await self._post_callback(job, {"error": message})
+                        result = await self._post_callback(job, {"error": callback_error})
                     result["status"] = "failed"
                     self._record(job, "completed", result=result)
                 except Exception:
@@ -2282,8 +2515,7 @@ class JobProcessor:
             if not job.future.done():
                 job.future.set_exception(WorkerError(message))
         finally:
-            if (job.operation in _CAPTION_LANE_OPERATIONS
-                    and (job.operation != "describeImage" or job.payload.get("_describe"))):
+            if _is_caption_job(job.operation, job.payload):
                 # Publish in job finish order, even after failure. Never carry a
                 # previous job's model forward when this job has no report.
                 model = job.reported_caption_model
@@ -2294,6 +2526,8 @@ class JobProcessor:
             if not job.future.done():
                 job.future.set_exception(WorkerError("Job interrupted before durable completion"))
             self._pending.pop(job.job_id, None)
+            if not self._pending:
+                self._idle_event.set()
             self._admission_leases.pop(job.job_id, None)
             if lease is not None:
                 lease.close()
@@ -2418,24 +2652,33 @@ class JobProcessor:
                   and timestamp is not None and timestamp == end)
         if job.operation == "on_demand" or timestamp is not None:
             lowered = {key.lower(): value for key, value in headers.items()}
-            start = lowered.get("x-start-timestamp")
-            if start is None:
-                values = parse_qs(urlsplit(url).query).get("start", [])
-                start = values[0] if values else None
+            query_values = parse_qs(urlsplit(url).query).get("start", [])
+            query_start = query_values[0] if query_values else None
+            header_start = lowered.get("x-start-timestamp")
+            start = header_start if header_start is not None else query_start
             try:
                 start = int(start)
                 requested = job.payload["timestamp"] if timestamp is None else timestamp
                 offset = (requested - start) / 1000
             except (ValueError, TypeError) as exc:
                 raise WorkerError("Video start timestamp is missing or invalid") from exc
-            maximum_offset = (self.max_video_duration_ms / 1000
-                              if job.operation in {"recognizeKeyFrames", "recognizeFaces",
-                                                   "indexKeyFrames", "reverify"} else 3600)
+            if job.operation in {"recognizeKeyFrames", "recognizeFaces",
+                                 "indexKeyFrames", "reverify"}:
+                maximum_offset = self.max_video_duration_ms / 1000
+                if header_start is not None and query_start is not None:
+                    try:
+                        requested_query_start = int(query_start)
+                    except (ValueError, TypeError):
+                        requested_query_start = None
+                    if requested_query_start is not None and start < requested_query_start:
+                        maximum_offset += min(15.0, (requested_query_start - start) / 1000)
+            else:
+                maximum_offset = 3600
             if not 0 <= offset <= maximum_offset:
                 raise WorkerError("Requested video frame is outside the supported interval")
         with tempfile.TemporaryDirectory(prefix="aikey-video-", dir=self.state_dir) as temporary:
             source, output = Path(temporary) / "input.mp4", Path(temporary) / "frame.jpg"
-            source.write_bytes(data)
+            await asyncio.to_thread(source.write_bytes, data)
             for attempt in range(2 if at_end else 1):
                 seek = ["-ss", str(offset)] if attempt == 0 else ["-sseof", "-1"]
                 frames = ["-frames:v", "1"] if attempt == 0 else ["-update", "1"]
@@ -2449,7 +2692,12 @@ class JobProcessor:
                     "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-fs", str(self.max_bytes), str(output),
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
                 try:
-                    await process.wait()
+                    await asyncio.wait_for(process.wait(), timeout=_FFMPEG_TIMEOUT_S)
+                except TimeoutError:
+                    if process.returncode is None:
+                        process.kill()
+                        await process.wait()
+                    raise WorkerError("ffmpeg timed out extracting a video frame")
                 except BaseException:
                     if process.returncode is None:
                         process.kill()
@@ -2462,7 +2710,7 @@ class JobProcessor:
                     break
                 if not at_end or attempt != 0:
                     raise WorkerError("ffmpeg could not extract a bounded video frame")
-            result = output.read_bytes()
+            result = await asyncio.to_thread(output.read_bytes)
             self._image_type(result)
             return result
 
@@ -2519,7 +2767,7 @@ class JobProcessor:
         limit = 32 * self.max_audio_ms + 4096          # 16 kHz x 16 bit, plus header
         with tempfile.TemporaryDirectory(prefix=AUDIO_TEMP_PREFIX, dir=self.state_dir) as temporary:
             source, output = Path(temporary) / "input.mp4", Path(temporary) / "audio.wav"
-            source.write_bytes(data)
+            await asyncio.to_thread(source.write_bytes, data)
             process = await asyncio.create_subprocess_exec(
                 executable, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
                 "-protocol_whitelist", "file,pipe", "-f", "mp4", "-i", str(source), "-vn",
@@ -2527,7 +2775,12 @@ class JobProcessor:
                 "-t", str(self.max_audio_ms / 1000), "-fs", str(limit), str(output),
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
             try:
-                await process.wait()
+                await asyncio.wait_for(process.wait(), timeout=_FFMPEG_TIMEOUT_S)
+            except TimeoutError:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
+                raise WorkerError("ffmpeg timed out extracting audio")
             except BaseException:
                 if process.returncode is None:
                     process.kill()
@@ -2535,7 +2788,7 @@ class JobProcessor:
                 raise
             if process.returncode != 0 or not output.is_file() or output.stat().st_size <= 44:
                 raise WorkerError("ffmpeg could not extract an audio track")
-            return output.read_bytes()
+            return await asyncio.to_thread(output.read_bytes)
 
     @_failure_observed("speech_request")
     async def _transcribe(self, wav, clip_ms):
@@ -2570,7 +2823,13 @@ class JobProcessor:
                 break
         clip_ms = job.payload["end"] - job.payload["start"]
         wav = await self._audio(data)
-        segments, synthetic = await self._transcribe(wav, clip_ms)
+        effective_clip_ms = (min(clip_ms, self.max_audio_ms)
+                             if job.payload["camera"] in self.speech_clip_cameras
+                             else clip_ms)
+        wav_ms = _wav_duration_ms(wav)
+        if wav_ms > 0:
+            effective_clip_ms = max(1, min(effective_clip_ms, wav_ms))
+        segments, synthetic = await self._transcribe(wav, effective_clip_ms)
         # The whole-clip row is the key's own and is bounded to the requested
         # event, while a model's timestamps are reported as the model gave them.
         if synthetic:
@@ -2595,7 +2854,8 @@ class JobProcessor:
         form.add_field("image", frame, filename="frame.jpg", content_type="image/jpeg")
         form.add_field("regions", json.dumps([region]))
         async with self._inference_session.post(self.faces["url"], data=form,
-                                                allow_redirects=False) as response:
+                                                allow_redirects=False,
+                                                timeout=aiohttp.ClientTimeout(total=_TAG_TIMEOUT_S)) as response:
             if response.status != 200:
                 raise WorkerError(f"Face server returned HTTP {response.status}")
             raw = await self._read_response(response, 1024 * 1024)
@@ -2617,25 +2877,68 @@ class JobProcessor:
         decode_job = job
         faces_list = job.payload["_faces"]
         index_list = job.payload.get("_index") or []
-        if faces_list or index_list:
+        captioning = job.payload.get("_caption") is True
+        caption_moments = list(job.payload.get("_caption_moments") or []) if captioning else []
+        window = job.payload.get("_face_window")
+        if window is not None:
+            faces_list = [face for face in faces_list if window[0] <= face[1] <= window[1]]
+            index_list = [target for target in index_list if window[0] <= target[1] <= window[1]]
+            if captioning:
+                caption_moments = [ts for ts in caption_moments if window[0] <= ts <= window[1]]
+            payload = {**job.payload, "start": window[0], "end": window[1], "_faces": faces_list}
+            if "_index" in payload:
+                payload["_index"] = index_list
+            if captioning:
+                payload["_caption_moments"] = caption_moments
+            decode_job = replace(job, payload=payload)
+        if faces_list or index_list or caption_moments:
             (_, url), = job.media
-            anchors = [face[1] for face in faces_list] + [target[1] for target in index_list]
+            anchors = ([face[1] for face in faces_list]
+                       + [target[1] for target in index_list]
+                       + caption_moments)
             data, headers, url, narrowed = await JobProcessor._fetch_adaptive(
                 self, url, "video", anchors=anchors)
             if narrowed is not None:
-                eff_start, eff_end = _effective_media_window(headers, narrowed)
+                base_window = narrowed
+                eff_start, eff_end = _effective_media_window(headers, base_window)
+                window_changed = True
+                empty_error = "No key moments remain inside narrowed media window"
+            elif "start" in decode_job.payload and "end" in decode_job.payload:
+                base_window = (decode_job.payload["start"], decode_job.payload["end"])
+                eff_start, eff_end = _effective_media_window(headers, base_window)
+                window_changed = eff_start > base_window[0]
+                empty_error = "No key moments remain inside exported media window"
+            else:
+                base_window = None
+                eff_start, eff_end = None, None
+                window_changed = False
+                empty_error = "No key moments remain inside exported media window"
+            if window_changed:
                 kept_faces = [face for face in faces_list if eff_start <= face[1] <= eff_end]
                 kept_index = [target for target in index_list if eff_start <= target[1] <= eff_end]
-                skipped = (len(faces_list) - len(kept_faces)) + (len(index_list) - len(kept_index))
+                kept_caption = ([ts for ts in caption_moments if eff_start <= ts <= eff_end]
+                                if captioning else [])
+                skipped = ((len(faces_list) - len(kept_faces))
+                           + (len(index_list) - len(kept_index))
+                           + (len(caption_moments) - len(kept_caption)))
                 if skipped:
                     self.media_window_counts["skipped_moments"] += skipped
-                if not kept_faces and not kept_index:
-                    raise WorkerError("No key moments remain inside narrowed media window")
-                payload = {**job.payload, "start": narrowed[0],
+                if captioning and not kept_caption:
+                    kept_caption = sorted({face[1] for face in kept_faces}
+                                          | {target[1] for target in kept_index})
+                if not kept_faces and not kept_index and not kept_caption:
+                    raise WorkerError(empty_error)
+                caption_moments = kept_caption
+                payload_start = narrowed[0] if narrowed is not None else eff_start
+                payload = {**decode_job.payload, "start": payload_start,
                            "_faces": kept_faces}
                 if "_index" in payload:
                     payload["_index"] = kept_index
-                decode_job = replace(job, payload=payload)
+                if captioning:
+                    payload["_caption_moments"] = kept_caption
+                decode_job = replace(decode_job, payload=payload)
+        if job.payload.get("camera") in self.faces.get("native", ()):
+            self.faces["counts"]["skipped_native_face_camera"] += 1
         if decode_job.payload["_faces"]:
             self.faces["counts"]["processed"] += 1
         for tracker, ts, coord, person in decode_job.payload["_faces"]:
@@ -2647,10 +2950,22 @@ class JobProcessor:
             faces, space = await self._detect_faces(frame, region)
             if not faces:
                 continue
-            best = max(faces, key=lambda face: face.get("score", 0))
+            valid_faces = []
+            for face in faces:
+                if (not isinstance(face, dict)
+                        or type(face.get("score")) not in (int, float)
+                        or not math.isfinite(face["score"])):
+                    raise WorkerError("Face server returned an invalid face")
+                valid_faces.append(face)
+            best = max(valid_faces, key=lambda face: face["score"])
             try:
                 name, top = self.faces["store"].match(best["embedding"], embedding_space=space)
+                if not isinstance(best["box"], (list, tuple)) or len(best["box"]) != 4:
+                    raise ValueError
                 x1, y1, x2, y2 = (float(v) for v in best["box"])
+                if (not all(math.isfinite(v) for v in (x1, y1, x2, y2))
+                        or not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1)):
+                    raise ValueError
             except (FaceStoreError, KeyError, TypeError, ValueError) as exc:
                 raise WorkerError("Face server returned an invalid face") from exc
             with Image.open(BytesIO(frame)) as picture:
@@ -2659,6 +2974,8 @@ class JobProcessor:
                 cx, cy = (x1 + x2) / 2 * width, (y1 + y2) / 2 * height
                 box = (int(max(0, cx - side / 2)), int(max(0, cy - side / 2)),
                        int(min(width, cx + side / 2)), int(min(height, cy + side / 2)))
+                if box[2] <= box[0] or box[3] <= box[1]:
+                    raise WorkerError("Face server returned an empty face crop")
                 crop = picture.convert("RGB").crop(box)
                 crop.thumbnail((256, 256))
                 out = BytesIO()
@@ -2682,6 +2999,10 @@ class JobProcessor:
                 "timeElapsedMs": elapsed}
         summary = {"faces": len(snapshots), "matched": matched}
         ram = None
+        description = ""
+        infer_txt_ms = 0
+        tags, moments, ram_crops = [], [], []
+        tag_ms = 0
         if decode_job.payload.get("_index"):
             prepared = time.monotonic()
             tags, moments, crops = await self._index_objects(decode_job, data, headers, url)
@@ -2692,13 +3013,33 @@ class JobProcessor:
             moments = [moment for moment in moments
                        if "searchSnapshots" not in moment
                        or str(moment["searchSnapshots"][0]["trackerID"]) in kept]
-            ram = ({"cameraId": job.payload["camera"], "eventId": job.payload["event"],
-                    "description": "", "status": "success", "keyMomentsTags": moments,
-                    "thumbnailTags": tags, "inferBoxMs": 0,
-                    "inferTagMs": round((time.monotonic() - prepared) * 1000), "inferTxtMs": 0,
-                    "preProcessMs": 0, "timeElapsedMs": round((time.monotonic() - started) * 1000)},
-                   [(name, image) for name, image in crops if name in kept])
+            ram_crops = [(name, image) for name, image in crops if name in kept]
+            tag_ms = round((time.monotonic() - prepared) * 1000)
             summary.update(indexed=len(tags), snapshots=len(moments))
+        if captioning:
+            sampled = sorted(set(caption_moments))
+            if len(sampled) > self.max_images:
+                if self.max_images == 1:
+                    sampled = [sampled[len(sampled) // 2]]
+                else:
+                    sampled = [sampled[index * (len(sampled) - 1) // (self.max_images - 1)]
+                               for index in range(self.max_images)]
+            caption_images = []
+            for ts in sampled:
+                frame = await self._video_frame(data, headers, url, decode_job, timestamp=ts)
+                self._image_type(frame)
+                caption_images.append(frame)
+            infer_started = time.monotonic()
+            description = await self._infer(caption_images, priority=1, caption_job=job)
+            infer_txt_ms = round((time.monotonic() - infer_started) * 1000)
+            summary["described"] = 1
+        if description or decode_job.payload.get("_index"):
+            ram = ({"cameraId": job.payload["camera"], "eventId": job.payload["event"],
+                    "description": description, "status": "success", "keyMomentsTags": moments,
+                    "thumbnailTags": tags, "inferBoxMs": 0,
+                    "inferTagMs": tag_ms, "inferTxtMs": infer_txt_ms,
+                    "preProcessMs": 0, "timeElapsedMs": round((time.monotonic() - started) * 1000)},
+                   ram_crops)
         if self.callback_mode == "disabled":
             return {"status": "processed", "jobId": job.job_id, "callback": "disabled",
                     "result": summary}
@@ -2724,6 +3065,7 @@ class JobProcessor:
             by_time.setdefault(ts, []).append((tracker, region, kind, mode, confidence))
         tags, moments, images = [], [], []
         tagging = bool(self._tag_server())
+        reid_enabled = self.person_reid is not None
         for ts, objects in sorted(by_time.items()):
             frame = await self._video_frame(data, headers, url, job, timestamp=ts)
             try:
@@ -2739,7 +3081,8 @@ class JobProcessor:
             picture = None
             for (tracker, region, kind, mode, confidence), vector in zip(objects, vectors):
                 embedding = [round(value, 6) for value in vector]
-                if mode == "existing" and not tagging:
+                want_reid = reid_enabled and kind == "person"
+                if mode == "existing" and not tagging and not want_reid:
                     tags.append({"keyMomentMs": ts, "tags": _class_tags(kind, confidence),
                                  "trackerID": tracker, "imgEmbed": embedding})
                     continue
@@ -2752,11 +3095,21 @@ class JobProcessor:
                 crop.thumbnail((512, 512))
                 out = BytesIO()
                 crop.save(out, format="JPEG", quality=85)
+                crop_jpeg = out.getvalue()
                 object_tags = _merged_tags(_class_tags(kind, confidence),
-                                           await self._ram_tags(out.getvalue()) if tagging else [])
+                                           await self._ram_tags(crop_jpeg) if tagging else [])
+                reid_vector = None
+                if want_reid:
+                    try:
+                        reid_vector = await self._person_reid_embed(crop_jpeg)
+                    except WorkerError:
+                        reid_vector = None
                 if mode == "existing":
-                    tags.append({"keyMomentMs": ts, "tags": object_tags,
-                                 "trackerID": tracker, "imgEmbed": embedding})
+                    entry = {"keyMomentMs": ts, "tags": object_tags,
+                             "trackerID": tracker, "imgEmbed": embedding}
+                    if reid_vector is not None:
+                        entry["reidEmbed"] = reid_vector
+                    tags.append(entry)
                     continue
                 name = f"{tracker}.jpg"
                 moments.append({"keyMomentMs": ts, "tags": object_tags,
@@ -2766,7 +3119,12 @@ class JobProcessor:
                                     "smartDetectHeatmap": "", "smartDetectSnapshot": name,
                                     "smartDetectSnapshotName": name,
                                     "smartDetectSnapshotType": kind, "trackerID": tracker}]})
-                images.append((str(tracker), out.getvalue()))
+                images.append((str(tracker), crop_jpeg))
+                if reid_vector is not None:
+                    # Protect attaches ramDetections.reidEmbedding only from thumbnailTags.
+                    tags.append({"keyMomentMs": ts, "tags": object_tags,
+                                 "trackerID": tracker, "imgEmbed": embedding,
+                                 "reidEmbed": reid_vector})
         return tags, moments, images
 
     async def _verify_vectors(self):
@@ -2819,13 +3177,27 @@ class JobProcessor:
         decode_job = job
         if narrowed is not None:
             eff_start, eff_end = _effective_media_window(headers, narrowed)
+            window_changed = True
+            empty_error = "No key moments remain inside narrowed media window"
+            payload_start = narrowed[0]
+        elif "_start" in job.payload and "_end" in job.payload:
+            base_window = (job.payload["_start"], job.payload["_end"])
+            eff_start, eff_end = _effective_media_window(headers, base_window)
+            window_changed = eff_start > base_window[0]
+            empty_error = "No key moments remain inside exported media window"
+            payload_start = eff_start
+        else:
+            window_changed = False
+            eff_start = eff_end = payload_start = None
+            empty_error = "No key moments remain inside exported media window"
+        if window_changed:
             kept = [obj for obj in objects if eff_start <= obj[1] <= eff_end]
             skipped = len(objects) - len(kept)
             if skipped:
                 self.media_window_counts["skipped_moments"] += skipped
             if not kept:
-                raise WorkerError("No key moments remain inside narrowed media window")
-            decode_job = replace(job, payload={**job.payload, "_start": narrowed[0],
+                raise WorkerError(empty_error)
+            decode_job = replace(job, payload={**job.payload, "_start": payload_start,
                                                "_objects": kept})
         prepared = time.monotonic()
         by_time = {}
@@ -2884,10 +3256,16 @@ class JobProcessor:
                 [vector] = await self._clip.embed_regions(data, [[0.0, 0.0, 1.0, 1.0]])
             except clip.ClipError as exc:
                 raise WorkerError(str(exc)) from exc
-            tags.append({"keyMomentMs": moment,
-                         "tags": _merged_tags(_class_tags(object_class), await self._ram_tags(data)),
-                         "trackerID": tracker,
-                         "imgEmbed": [round(value, 6) for value in vector]})
+            entry = {"keyMomentMs": moment,
+                     "tags": _merged_tags(_class_tags(object_class), await self._ram_tags(data)),
+                     "trackerID": tracker,
+                     "imgEmbed": [round(value, 6) for value in vector]}
+            if self.person_reid is not None and object_class == "person":
+                try:
+                    entry["reidEmbed"] = await self._person_reid_embed(data)
+                except WorkerError:
+                    pass
+            tags.append(entry)
             self.retroactive["crops_indexed"] += 1
         elapsed = round((time.monotonic() - started) * 1000)
         payload = {"cameraId": job.payload["camera"], "eventId": job.payload["event"],
@@ -2955,6 +3333,92 @@ class JobProcessor:
             return {"status": "processed", "jobId": job.job_id, "callback": "disabled", "result": summary}
         result = await self._post_callback(job, payload)
         result["result"] = summary                    # vectors stay out of the journal
+        return result
+
+    async def _person_reid_embed(self, jpeg):
+        """1024-d basic-mode person ReID vector from the local ReID server."""
+        if not self.person_reid:
+            raise WorkerError("Person ReID service is not configured")
+        form = aiohttp.FormData()
+        form.add_field("image", jpeg, filename="person.jpg", content_type="image/jpeg")
+        try:
+            async with self._inference_session.post(
+                    self.person_reid["server"] + "/v1/reid", data=form, allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=_TAG_TIMEOUT_S)) as response:
+                if response.status != 200:
+                    raise WorkerError("Person ReID server returned an error")
+                raw = await self._read_response(response, 262144)
+            model, vector = person_reid.parse_embedding_response(
+                raw, expected_model=self._person_reid_model
+            )
+            if self._person_reid_model is None:
+                self._person_reid_model = model
+        except (WorkerError, person_reid.PersonReIDError, aiohttp.ClientError,
+                asyncio.TimeoutError, ValueError, TypeError):
+            self.person_reid_counts["embedding_failures"] += 1
+            raise WorkerError("Person ReID embedding failed") from None
+        self.person_reid_counts["embeddings"] += 1
+        return vector
+
+    async def _person_reid_segments(self, jpeg):
+        """Person bounding boxes and contours from the local segmenter."""
+        if not self.person_reid:
+            raise WorkerError("Person ReID service is not configured")
+        form = aiohttp.FormData()
+        form.add_field("image", jpeg, filename="frame.jpg", content_type="image/jpeg")
+        try:
+            async with self._inference_session.post(
+                    self.person_reid["server"] + "/v1/segment", data=form, allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=_TAG_TIMEOUT_S)) as response:
+                if response.status != 200:
+                    raise WorkerError("Person segmentation server returned an error")
+                raw = await self._read_response(response, 262144)
+            return person_reid.segment_response(raw)
+        except (WorkerError, person_reid.PersonReIDError, aiohttp.ClientError,
+                asyncio.TimeoutError, ValueError, TypeError):
+            self.person_reid_counts["segment_failures"] += 1
+            raise WorkerError("Person segmentation failed") from None
+
+    async def _execute_segment_video(self, job):
+        from PIL import Image
+        (_, url), = job.media
+        timestamp = job.payload["timestamp"]
+        data, headers, url, _ = await self._fetch_adaptive(url, "video", anchors=[timestamp])
+        frame = await self._video_frame(data, headers, url, job, timestamp=timestamp)
+        segments = await self._person_reid_segments(frame)
+        results = []
+        if segments:
+            with Image.open(BytesIO(frame)) as picture:
+                rgb = picture.convert("RGB")
+                width, height = rgb.size
+                for seg in segments:
+                    bx, by, bw, bh = seg["bbox"]
+                    x1 = max(0, min(width - 1, int(math.floor(bx * width / 1000.0))))
+                    y1 = max(0, min(height - 1, int(math.floor(by * height / 1000.0))))
+                    x2 = max(x1 + 1, min(width, int(math.ceil((bx + bw) * width / 1000.0))))
+                    y2 = max(y1 + 1, min(height, int(math.ceil((by + bh) * height / 1000.0))))
+                    out = BytesIO()
+                    rgb.crop((x1, y1, x2, y2)).save(out, format="JPEG", quality=92)
+                    try:
+                        vector = await self._person_reid_embed(out.getvalue())
+                    except WorkerError:
+                        # A single failed person crop must not discard every
+                        # other person's result from this frame.
+                        continue
+                    results.append({
+                        "embedding": vector,
+                        "bbox": seg["bbox"],
+                        "contour": seg["contour"],
+                        "contours": [seg["contour"]],
+                        "objectType": "person",
+                    })
+        self.person_reid_counts["segments"] += 1
+        payload = {"results": results}
+        summary = {"segments": len(results)}
+        if self.callback_mode == "disabled":
+            return {"status": "processed", "jobId": job.job_id, "callback": "disabled", "result": summary}
+        result = await self._post_callback(job, payload)
+        result["result"] = summary
         return result
 
     async def _reid_vector(self, jpeg):
@@ -3178,13 +3642,27 @@ class JobProcessor:
         decode_job = job
         if narrowed is not None:
             eff_start, eff_end = _effective_media_window(headers, narrowed)
+            window_changed = True
+            empty_error = "No key moments remain inside narrowed media window"
+            payload_start = narrowed[0]
+        elif "start" in job.payload and "end" in job.payload:
+            base_window = (job.payload["start"], job.payload["end"])
+            eff_start, eff_end = _effective_media_window(headers, base_window)
+            window_changed = eff_start > base_window[0]
+            empty_error = "No key moments remain inside exported media window"
+            payload_start = eff_start
+        else:
+            window_changed = False
+            eff_start = eff_end = payload_start = None
+            empty_error = "No key moments remain inside exported media window"
+        if window_changed:
             kept = [target for target in targets if eff_start <= target[1] <= eff_end]
             skipped = len(targets) - len(kept)
             if skipped:
                 self.media_window_counts["skipped_moments"] += skipped
             if not kept:
-                raise WorkerError("No key moments remain inside narrowed media window")
-            decode_job = replace(job, payload={**job.payload, "start": narrowed[0],
+                raise WorkerError(empty_error)
+            decode_job = replace(job, payload={**job.payload, "start": payload_start,
                                                "_index": kept})
         prepared = time.monotonic()
         tags, moments, images = await self._index_objects(decode_job, data, headers, url)
@@ -3214,6 +3692,8 @@ class JobProcessor:
             return await self._execute_describe_image(job)
         if job.operation == "reidEmbed":
             return await self._execute_reid_embed(job)
+        if job.operation == "segmentVideo":
+            return await self._execute_segment_video(job)
         if job.operation == "sessionDescribe":
             return await self._execute_session_describe(job)
         if job.operation == "enhanceImage":
@@ -3233,11 +3713,29 @@ class JobProcessor:
                 moments = sorted(set(job.payload["keyMoments"]))
                 if window is not None:
                     moments = [ts for ts in moments if window[0] <= ts <= window[1]]
+                    if not moments:
+                        moments = sorted({target[1]
+                                          for target in decode_job.payload.get("_index", [])
+                                          if window[0] <= target[1] <= window[1]})
                 data, headers, url, narrowed = await JobProcessor._fetch_adaptive(
                     self, url, kind, anchors=moments)
                 if narrowed is not None:
                     eff_start, eff_end = _effective_media_window(headers, narrowed)
-                    payload = {**decode_job.payload, "start": narrowed[0]}
+                    window_changed = True
+                    empty_error = "No key moments remain inside narrowed media window"
+                    payload_start = narrowed[0]
+                elif "start" in decode_job.payload and "end" in decode_job.payload:
+                    base_window = (decode_job.payload["start"], decode_job.payload["end"])
+                    eff_start, eff_end = _effective_media_window(headers, base_window)
+                    window_changed = eff_start > base_window[0]
+                    empty_error = "No key moments remain inside exported media window"
+                    payload_start = eff_start
+                else:
+                    window_changed = False
+                    eff_start = eff_end = payload_start = None
+                    empty_error = "No key moments remain inside exported media window"
+                if window_changed:
+                    payload = {**decode_job.payload, "start": payload_start}
                     if "_index" in payload:
                         payload["_index"] = [target for target in payload["_index"]
                                              if eff_start <= target[1] <= eff_end]
@@ -3248,7 +3746,7 @@ class JobProcessor:
                     if skipped:
                         self.media_window_counts["skipped_moments"] += skipped
                     if not moments:
-                        raise WorkerError("No key moments remain inside narrowed media window")
+                        raise WorkerError(empty_error)
                 thumbnail_tags, key_moment_tags, snapshot_images = await self._index_objects(
                     decode_job, data, headers, url)
                 if len(moments) > self.max_images:
@@ -3315,12 +3813,17 @@ class JobProcessor:
                     raise WorkerError("Embedding service returned wrong result count")
                 payload["descEmbedding"] = vectors[0]
         if self.callback_mode == "disabled":
-            return {"status": "processed", "jobId": job.job_id, "callback": "disabled", "result": payload}
+            summary = ({**payload, "thumbnailTags": len(thumbnail_tags),
+                        "keyMomentsTags": len(key_moment_tags)}
+                       if thumbnail_tags or key_moment_tags else payload)
+            return {"status": "processed", "jobId": job.job_id, "callback": "disabled",
+                    "result": _journal_summary(summary)}
         result = await self._post_callback(job, payload, images=snapshot_images)
         if thumbnail_tags or key_moment_tags:
             # Keep the journal's caption record but not the embeddings.
             result["result"] = {**payload, "thumbnailTags": len(thumbnail_tags),
                                 "keyMomentsTags": len(key_moment_tags)}
+        result["result"] = _journal_summary(result.get("result"))
         return result
 
     @_failure_observed("callback")
@@ -3410,6 +3913,16 @@ class JobProcessor:
             lease = self._admission_leases.pop(job.job_id, None)
             if lease is not None:
                 lease.close()
+        while self._speech_waiting:
+            *_, job = heapq.heappop(self._speech_waiting)
+            if not job.future.done():
+                job.future.set_exception(WorkerError("Worker stopped before job admission completed"))
+            self._pending.pop(job.job_id, None)
+            lease = self._admission_leases.pop(job.job_id, None)
+            if lease is not None:
+                lease.close()
+        if not self._pending:
+            self._idle_event.set()
         if self._embedding_service is not None:
             await self._embedding_service.close()
         if self._clip is not None:
@@ -3426,6 +3939,16 @@ class JobProcessor:
             self.intake.finish()
         except Exception:
             pass
+
+
+def _journal_summary(value):
+    """Keep privacy-safe journal summaries; never persist a raw embedding vector."""
+    if isinstance(value, dict) and "descEmbedding" in value:
+        value = dict(value)
+        embedding = value.pop("descEmbedding")
+        if isinstance(embedding, list):
+            value["descEmbeddingLength"] = len(embedding)
+    return value
 
 
 def _wav_duration_ms(wav: bytes) -> int:
