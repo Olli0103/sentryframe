@@ -199,7 +199,14 @@ async def test_password_rotation_is_persistent_and_checks_old_password(config, t
     failed = decode_message(await device.handle_message(request("changeUserPassword", body)))
     assert failed.header["errorCode"] == 13
     body["passwordOld"] = "test-only-password"
-    assert decode_message(await device.handle_message(request("changeUserPassword", body, "two"))).header["errorCode"] == 0
+    reply = decode_message(await device.handle_message(request("changeUserPassword", body, "two")))
+    assert reply.header["errorCode"] == 0
+    assert reply.body == body
+    replayed = decode_message(await device.handle_message(request("changeUserPassword", body, "two")))
+    assert replayed.header["errorCode"] == 0
+    assert "passwordOld" not in replayed.body and "passwordNew" not in replayed.body
+    cached_raw = b"".join(raw for _, raw in device._completed.values())
+    assert b"new-test-password" not in cached_raw and b"test-only-password" not in cached_raw
     raw = device.state_path.read_text()
     assert "new-test-password" not in raw and "test-only-password" not in raw
     reloaded = service(config, tmp_path)
@@ -630,3 +637,122 @@ async def test_search_credential_rotation_requires_handler_and_acknowledges_only
     assert decode_message(await device.handle_message(request("changeUserPassword", body, "second"))).header["errorCode"] == 0
     assert rotations == [("lab-admin", "new-test-password")]
     assert device._password_matches("lab-admin", "new-test-password")
+
+
+async def test_save_state_failure_rolls_back_state_and_headers(config, tmp_path, monkeypatch):
+    device = service(config, tmp_path)
+    original_state = deepcopy(device._state)
+    original_headers = device._headers()
+
+    def failed_save():
+        raise OSError("Synthetic disk full")
+
+    monkeypatch.setattr(device, "_save_state", failed_save)
+    async with TestClient(TestServer(device.create_app())) as client:
+        body = adoption(config)
+        body["token"] = "synthetic-unpersisted-token"
+        response = await client.post("/api/adopt", json=body)
+        assert response.status == 500
+    assert device._state == original_state
+    assert device._headers() == original_headers
+    assert "x-token" not in device._headers()
+
+    reply = decode_message(await device.handle_message(request("setConsoleInfo", {
+        "controller": {"consoleName": "Mutated", "protectVersion": "7.3.68"},
+    }, "console-fail")))
+    assert reply.header["errorCode"] != 0
+    assert device._state == original_state
+
+    reply = decode_message(await device.handle_message(request("setInfo", {"hostname": "mutated-host"}, "info-fail")))
+    assert reply.header["errorCode"] != 0
+    assert device._state == original_state
+
+    reply = decode_message(await device.handle_message(request("updateTimezone", {"timezone": "UTC"}, "tz-fail")))
+    assert reply.header["errorCode"] != 0
+    assert device._state == original_state
+
+    reply = decode_message(await device.handle_message(request("changeAiInferAgentSettings", {"modelMode": "basic"}, "mode-fail")))
+    assert reply.header["errorCode"] != 0
+    assert device._state == original_state
+
+    reply = decode_message(await device.handle_message(request("changeAiInferAgentSettings", {
+        "deepModeSupported": False, "enableFaceEnhance": False, "enableFaceRecognize": False,
+        "enableLprRecognize": False, "enableRAM": False, "enableSTT": False,
+    }, "settings-fail")))
+    assert reply.header["errorCode"] != 0
+    assert device._state == original_state
+
+    reply = decode_message(await device.handle_message(request("updateLcmSettings", {"brightness": 50}, "lcm-fail")))
+    assert reply.header["errorCode"] != 0
+    assert device._state == original_state
+
+    monkeypatch.undo()
+    # Oversized console info exceeds _MAX_STATE_BYTES and must roll back cleanly.
+    reply = decode_message(await device.handle_message(request("setConsoleInfo", {
+        "controller": {"consoleName": "x" * 70_000, "protectVersion": "7.3.68"},
+    }, "console-oversized")))
+    assert reply.header["errorCode"] != 0
+    assert device._state == original_state
+
+
+@pytest.mark.parametrize("controller_info", [
+    {"consoleName": "x" * 257},
+    {"id": "x" * 257},
+    {"protectVersion": "x" * 257},
+    {"consoleName": "bad\nname"},
+    {"id": 123},
+    {"protectVersion": ["7.3.68"]},
+    {"supportsDbCredential": "true"},
+    {"supportsDbCredential": 1},
+])
+async def test_set_console_info_rejects_oversized_and_wrong_typed_fields(config, tmp_path, controller_info):
+    from copy import deepcopy
+    device = service(config, tmp_path)
+    original_state = deepcopy(device._state)
+    reply = decode_message(await device.handle_message(request("setConsoleInfo", {
+        "controller": controller_info,
+    }, "console-invalid")))
+    assert reply.header["errorCode"] != 0
+    assert device._state == original_state
+
+
+async def test_change_describe_prompts_rolls_back_state_on_save_failure(tmp_path, monkeypatch):
+    from aikey.device import DeviceService
+    from test_deep_mode import deep_device_config, prompts_body
+
+    async def admit(_body):
+        return {"accepted": True}
+
+    device = DeviceService(deep_device_config(), tmp_path, admit)
+    device._state["describe_config_hash"] = "previous-hash"
+    device._save_state()
+
+    def boom():
+        raise OSError("synthetic write failure")
+
+    monkeypatch.setattr(device, "_save_state", boom)
+    reply = decode_message(await device.handle_message(request("changeDescribePrompts", prompts_body(), "prompts-fail")))
+    assert reply.header["errorCode"] != 0
+    assert device._state["describe_config_hash"] == "previous-hash"
+
+
+def test_feature_flags_cannot_advertise_deep_or_vlm_when_disabled(config, tmp_path):
+    from aikey.config import ConfigError, defaults, validate_config
+
+    config["device"]["feature_flags"] = {
+        "supportDeepMode": True,
+        "supportVlm": True,
+        "aiMode": "deep",
+        "describeConfigHash": "forged-hash",
+    }
+    device = service(config, tmp_path)
+    flags = device.get_info()["featureFlags"]
+    assert flags["supportDeepMode"] is False
+    assert flags["supportVlm"] is False
+    assert flags["aiMode"] == "basic"
+    assert "describeConfigHash" not in flags
+
+    bad = defaults(tmp_path / "bad-state", "020000000001")
+    bad["device"]["feature_flags"] = ["not-a-dict"]
+    with pytest.raises(ConfigError, match="feature_flags"):
+        validate_config(bad)

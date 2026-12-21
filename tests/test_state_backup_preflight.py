@@ -208,6 +208,60 @@ def test_a_backup_missing_a_profile_or_naming_an_unknown_one_is_refused(tmp_path
     assert "unknown_profile" in codes(validate(partial, live), "aiport:nas-9")
 
 
+def test_manifest_rejects_absolute_traversal_and_unsafe_member_names(tmp_path, live):
+    outside = tmp_path / "outside-secret"
+    outside.write_text("synthetic-outside-data")
+    backup = backup_of(tmp_path, live)
+    outside_digest = hashlib.sha256(outside.read_bytes()).hexdigest()
+    for bad_name in ("", str(outside), "/etc/passwd", "sub\\file", "a/../config.json", "./config.json", "a\x00b"):
+        manifest = json.loads((backup / "manifest.json").read_text())
+        manifest["profiles"]["aikey"]["files"][bad_name] = outside_digest
+        (backup / "manifest.json").write_text(json.dumps(manifest))
+        result = validate(backup, live)
+        assert result["restorable"] is False
+        assert "partial_archive" in codes(result, "aikey")
+
+
+def test_manifest_rejects_intermediate_directory_symlink(tmp_path, live):
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir(mode=0o700)
+    target_file = outside_dir / "member.txt"
+    target_file.write_text("synthetic")
+    target_digest = hashlib.sha256(target_file.read_bytes()).hexdigest()
+    backup = backup_of(tmp_path, live)
+    (backup / "aikey" / "linked").symlink_to(outside_dir, target_is_directory=True)
+    manifest = json.loads((backup / "manifest.json").read_text())
+    manifest["profiles"]["aikey"]["files"]["linked/member.txt"] = target_digest
+    (backup / "manifest.json").write_text(json.dumps(manifest))
+    result = validate(backup, live)
+    assert result["restorable"] is False
+    assert "partial_archive" in codes(result, "aikey")
+
+
+def test_manifest_rejects_fifo_and_oversized_member_without_blocking(tmp_path, live):
+    import os
+    backup = backup_of(tmp_path, live)
+    fifo = backup / "aikey" / "pipe"
+    os.mkfifo(fifo, 0o600)
+    manifest = json.loads((backup / "manifest.json").read_text())
+    manifest["profiles"]["aikey"]["files"]["pipe"] = hashlib.sha256(b"").hexdigest()
+    (backup / "manifest.json").write_text(json.dumps(manifest))
+    result = validate(backup, live)
+    assert result["restorable"] is False
+    assert "partial_archive" in codes(result, "aikey")
+
+    fifo.unlink()
+    big = backup / "aikey" / "big"
+    big.write_bytes(b"x" * (1024 * 1024 + 1))
+    manifest = json.loads((backup / "manifest.json").read_text())
+    del manifest["profiles"]["aikey"]["files"]["pipe"]
+    manifest["profiles"]["aikey"]["files"]["big"] = hashlib.sha256(big.read_bytes()).hexdigest()
+    (backup / "manifest.json").write_text(json.dumps(manifest))
+    result = validate(backup, live)
+    assert result["restorable"] is False
+    assert "partial_archive" in codes(result, "aikey")
+
+
 # --- control-site view ------------------------------------------------------
 
 import aiohttp  # noqa: E402
@@ -246,3 +300,63 @@ async def test_the_control_site_shows_counts_and_codes_only_behind_sign_in(tmp_p
     finally:
         await client.close()
         await server.close()
+
+
+def make_split_key(root, external):
+    state = root / "state"
+    state.mkdir(parents=True, mode=0o700)
+    (state / "faces").mkdir(mode=0o700)
+    write(root / "config.json", {
+        "runtime": {"state_dir": "/state/key5/state"},
+        "controller": {"ca_file": "/state/key5/state/controller-ca.pem",
+                       "search_ca_file": "/state/key5/state/controller-search-ca.pem"},
+        "inference": {"api_key_file": str(external)},
+        "speech_to_text": {"api_key_file": str(external)},
+        "database": {"password_file": "/state/key5/database-password"},
+        "search": {"enabled": True},
+        "device": {"mac": KEY_MAC},
+    })
+    write(root / "database-password", "synthetic database password\n")
+    for name in ("device-state.json", "device.crt", "device.key", "controller-ca.pem",
+                 "controller-search-ca.pem", "search-profile.json"):
+        content = {"schema": 1, "mac": KEY_MAC, "adopted": True} if name == "device-state.json" else f"synthetic {name}\n"
+        write(state / name, content)
+    return root
+
+
+def test_split_layout_with_external_private_secrets_validates_with_dependencies(tmp_path, monkeypatch):
+    from pathlib import PurePosixPath
+    from aikey import state_layout
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    external = private / "openai-api-key"
+    external.write_text("synthetic external secret\n")
+    external.chmod(0o600)
+    monkeypatch.setattr(state_layout, "EXTERNAL_REFERENCE_ROOTS", (PurePosixPath(str(private)),))
+    root = make_split_key(tmp_path / "key5", external)
+    root.chmod(0o700)
+    live = {"aikey": ("aikey", root)}
+
+    report = inventory(live)
+    profile = report["profiles"]["aikey"]
+    assert report["ready_for_backup"] is True
+    assert profile["problems"] == []
+    assert profile["required_present"] == profile["required"] == 7
+    assert profile["secret_references"] == 1 and profile["secrets_present"] == 1
+    assert profile["external_secret_references"] == 2 and profile["external_secrets_present"] == 2
+    assert str(root) not in json.dumps(report)
+
+    backup = backup_of(tmp_path, live)
+    result = validate(backup, live)
+    assert result == {"restorable": True, "problems": [],
+                      "profiles": {"aikey": {"files": 8, "problems": []}},
+                      "external_secrets_required": ["inference_key", "speech_key"]}
+    assert "synthetic external secret" not in json.dumps(result)
+
+    external.chmod(0o644)
+    assert "external_secret_unsafe_mode:inference_key" in inventory(live)["profiles"]["aikey"]["problems"]
+    external.unlink()
+    report = inventory(live)
+    assert report["ready_for_backup"] is False
+    assert "external_secret_missing:inference_key" in report["profiles"]["aikey"]["problems"]
+    assert validate(backup, live)["restorable"] is False

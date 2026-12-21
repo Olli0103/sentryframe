@@ -205,3 +205,56 @@ def test_an_over_limit_journal_raises_the_hourly_and_daily_abort(tmp_path):
     (root / "caption-budget.json").write_text(json.dumps({"high_water_ns": now_ns, "reservations": items}))
     report = preflight(root, {"worker": {"continuous": {"camera_models": ["G6"]}}}, health=None, now=NOW)
     assert report["abort"]["codes"] == ["hourly_budget_exceeded", "daily_ceiling_exceeded"]
+
+
+def test_abort_flags_unreserved_captioned_recognize_faces_but_not_local_faces(tmp_path):
+    root = state(tmp_path)
+    config = {"worker": {"continuous": {"camera_models": ["G6"]}}}
+    health = {"device": {"adopted": True, "connected": True}, "worker": {}}
+    # Non-captioned recognizeFaces record stays excluded.
+    (root / "worker-jobs" / f"{'1' * 64}.json").write_text(json.dumps(
+        {"jobId": "1" * 64, "fingerprint": "f" * 64, "state": "completed", "updatedAt": NOW - 60,
+         "operation": "recognizeFaces",
+         "result": {"status": "processed", "result": {"faces": 1, "matched": 1}}}))
+    report = preflight(root, config, health=health, now=NOW)
+    assert report["abort"]["checks"]["caption_jobs_without_reservation"] == 0
+    assert "caption_without_reservation" not in report["abort"]["codes"]
+
+    # Captioned recognizeFaces record without a budget reservation triggers abort.
+    (root / "worker-jobs" / f"{'2' * 64}.json").write_text(json.dumps(
+        {"jobId": "2" * 64, "fingerprint": "f" * 64, "state": "completed", "updatedAt": NOW - 60,
+         "operation": "recognizeFaces",
+         "result": {"status": "processed", "result": {"faces": 1, "matched": 1, "described": 1}}}))
+    report = preflight(root, config, health=health, now=NOW)
+    assert report["abort"]["checks"]["caption_jobs_without_reservation"] == 1
+    assert "caption_without_reservation" in report["abort"]["codes"]
+
+
+def test_abort_excludes_local_operations_and_flags_described_image(tmp_path):
+    root = state(tmp_path)
+    config = {"worker": {"continuous": {"camera_models": ["G6"]}}}
+    health = {"device": {"adopted": True, "connected": True}, "worker": {}}
+    local_records = [
+        ("1", "segmentVideo", {"segments": 1}),
+        ("2", "enhanceImage", {"enhanced": True, "bytes": 128}),
+        ("3", "describeImage", {"tags": 2, "described": False}),
+        ("4", "reidEmbed", {"embedded": 1}),
+        ("5", "sessionDescribe", {"described": 1}),
+    ]
+    for digit, operation, summary in local_records:
+        (root / "worker-jobs" / f"{digit * 64}.json").write_text(json.dumps({
+            "jobId": digit * 64, "fingerprint": "f" * 64, "state": "completed",
+            "updatedAt": NOW - 60, "operation": operation,
+            "result": {"status": "processed", "result": summary}}))
+    report = preflight(root, config, health=health, now=NOW)
+    assert report["abort"]["checks"]["caption_jobs_without_reservation"] == 0
+    assert "caption_without_reservation" not in report["abort"]["codes"]
+
+    (root / "worker-jobs" / f"{'6' * 64}.json").write_text(json.dumps({
+        "jobId": "6" * 64, "fingerprint": "f" * 64, "state": "completed",
+        "updatedAt": NOW - 60, "operation": "describeImage",
+        "result": {"status": "processed", "result": {"tags": 1, "described": True}}}))
+    report = preflight(root, config, health=health, now=NOW)
+    assert report["abort"]["checks"]["caption_jobs_without_reservation"] == 1
+    assert "caption_without_reservation" in report["abort"]["codes"]
+

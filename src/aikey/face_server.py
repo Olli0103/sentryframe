@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import io
 import json
 import math
 from pathlib import Path
@@ -27,9 +28,12 @@ from .faces import checked_embedding_space
 
 
 _MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_MAX_IMAGE_SIDE = 8192
+_MAX_IMAGE_PIXELS = 40_000_000
 _MAX_REGION_BYTES = 65536
 _MAX_REGIONS = 16
 _MAX_FACES = 16
+_MAX_DETECT_SIDE = 1280
 
 # (jpeg bytes, regions or None) -> [(box xyxy normalized, score, embedding)]
 Analyzer = Callable[[bytes, list | None],
@@ -80,6 +84,24 @@ def parse_regions(raw: str | None) -> list[tuple[float, float, float, float]] | 
     return regions
 
 
+def _check_jpeg_header(jpeg: bytes) -> tuple[int, int]:
+    """Validate JPEG format and bounded dimensions before OpenCV full decode."""
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(jpeg)) as picture:
+            if (picture.format != "JPEG"
+                    or picture.width <= 0 or picture.height <= 0
+                    or max(picture.size) > _MAX_IMAGE_SIDE
+                    or picture.width * picture.height > _MAX_IMAGE_PIXELS):
+                raise ImageError("JPEG required")
+            return picture.size
+    except ImageError:
+        raise
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise ImageError("Unreadable JPEG") from exc
+
+
 def opencv_analyzer(detector_path: str, recognizer_path: str, *,
                     score_threshold: float = 0.8) -> Analyzer:
     import cv2
@@ -92,41 +114,78 @@ def opencv_analyzer(detector_path: str, recognizer_path: str, *,
         raise ImageError("Face model changed during loading")
 
     def analyze(jpeg, regions):
-        # YuNet is opened per region; never label a replaced graph with the
-        # startup space. Immutable model mounts remain an operator prerequisite.
+        # Validate header before cv2.imdecode to prevent memory-bomb decodes.
+        _check_jpeg_header(jpeg)
+        # Never label a replaced graph with the startup space. Immutable model
+        # mounts remain an operator prerequisite.
         if _model_digest(detector_path) != detector_digest:
             raise ImageError("Face model changed after loading")
         image = cv2.imdecode(numpy.frombuffer(jpeg, dtype=numpy.uint8), cv2.IMREAD_COLOR)
         if image is None or image.ndim != 3:
             raise ImageError("Unreadable JPEG")
         height, width = image.shape[:2]
-        found = []
+        candidates = []
+        detectors = {}
         for x1, y1, x2, y2 in regions or [(0.0, 0.0, 1.0, 1.0)]:
             left, top = int(x1 * width), int(y1 * height)
             crop = image[top:max(top + 1, int(y2 * height)), left:max(left + 1, int(x2 * width))]
             if crop.shape[0] < 16 or crop.shape[1] < 16:
                 continue
-            detector = cv2.FaceDetectorYN.create(detector_path, "", (crop.shape[1], crop.shape[0]),
-                                                 score_threshold, 0.3, _MAX_FACES)
-            _, faces = detector.detect(crop)
+            crop_h, crop_w = crop.shape[:2]
+            scale = min(1.0, _MAX_DETECT_SIDE / max(crop_h, crop_w))
+            if scale < 1.0:
+                work = cv2.resize(crop, (max(1, round(crop_w * scale)),
+                                         max(1, round(crop_h * scale))),
+                                  interpolation=cv2.INTER_AREA)
+            else:
+                work = crop
+            work_h, work_w = work.shape[:2]
+            size = (work_w, work_h)
+            detector = detectors.get(size)
+            if detector is None:
+                detector = cv2.FaceDetectorYN.create(detector_path, "", size,
+                                                     score_threshold, 0.3, _MAX_FACES)
+                detectors[size] = detector
+            _, faces = detector.detect(work)
             for face in (faces if faces is not None else [])[:_MAX_FACES]:
-                aligned = recognizer.alignCrop(crop, face)
-                embedding = recognizer.feature(aligned).flatten().tolist()
                 fx, fy, fw, fh = (float(v) for v in face[:4])
-                box = (max(0.0, (left + fx) / width), max(0.0, (top + fy) / height),
-                       min(1.0, (left + fx + fw) / width), min(1.0, (top + fy + fh) / height))
+                score = float(face[-1])
+                if not all(math.isfinite(v) for v in (fx, fy, fw, fh, score)):
+                    continue
+                x_scale, y_scale = crop_w / work_w, crop_h / work_h
+                scaled_face = face.copy()
+                for index in range(min(14, max(0, len(scaled_face) - 1))):
+                    scaled_face[index] *= x_scale if index % 2 == 0 else y_scale
+                box = (max(0.0, (left + fx * x_scale) / width),
+                       max(0.0, (top + fy * y_scale) / height),
+                       min(1.0, (left + (fx + fw) * x_scale) / width),
+                       min(1.0, (top + (fy + fh) * y_scale) / height))
                 if box[0] < box[2] and box[1] < box[3]:
-                    found.append((box, float(face[-1]), embedding))
+                    candidates.append((score, box, crop, scaled_face))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        found = []
+        for score, box, crop, face in candidates[:_MAX_FACES]:
+            aligned = recognizer.alignCrop(crop, face)
+            embedding = [float(v) for v in recognizer.feature(aligned).flatten().tolist()]
+            if len(embedding) != 128 or not all(math.isfinite(v) for v in embedding):
+                continue
+            found.append((box, score, embedding))
         if _model_digest(detector_path) != detector_digest:
             raise ImageError("Face model changed during analysis")
-        return found[:_MAX_FACES]
+        return found
     analyze.embedding_space = space
     return analyze
 
 
-def build_app(analyze: Analyzer, *, embedding_space: str | None = None) -> web.Application:
+_MAX_PENDING_REQUESTS = 8
+
+
+def build_app(analyze: Analyzer, *, embedding_space: str | None = None,
+              max_pending: int = _MAX_PENDING_REQUESTS) -> web.Application:
     if embedding_space is not None:
         checked_embedding_space(embedding_space)
+    if type(max_pending) is not int or max_pending < 1:
+        raise ValueError("max_pending must be a positive integer")
     lock = asyncio.Lock()
     operations = set()
     counters = {"requests": 0, "analyzed": 0, "faces": 0, "rejected": 0, "failed": 0}
@@ -148,10 +207,13 @@ def build_app(analyze: Analyzer, *, embedding_space: str | None = None) -> web.A
                 return web.json_response({"error": "analysis_failed"}, status=500)
         counters["analyzed"] += 1
         counters["faces"] += len(result)
-        return web.json_response({**({"embedding_space": embedding_space}
-                                    if embedding_space is not None else {}), "faces": [
-            {"box": [round(v, 5) for v in box], "score": round(score, 4), "embedding": embedding}
-            for box, score, embedding in result]})
+        return web.json_response(
+            {**({"embedding_space": embedding_space} if embedding_space is not None else {}),
+             "faces": [
+                 {"box": [round(v, 5) for v in box], "score": round(score, 4), "embedding": embedding}
+                 for box, score, embedding in result]},
+            dumps=lambda value: json.dumps(value, allow_nan=False),
+        )
 
     def completed(work):
         operations.discard(work)
@@ -184,6 +246,8 @@ def build_app(analyze: Analyzer, *, embedding_space: str | None = None) -> web.A
         except (ValueError, AssertionError, BadHttpMessage, RuntimeError):
             counters["rejected"] += 1
             return web.json_response({"error": "invalid_request"}, status=400)
+        if len(operations) >= max_pending:
+            return web.json_response({"error": "server_busy"}, status=503)
         work = asyncio.create_task(run_analysis(request, image, regions))
         operations.add(work)
         work.add_done_callback(completed)

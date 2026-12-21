@@ -299,6 +299,35 @@ async def test_a_crop_on_another_host_is_refused(controller, tmp_path, url):
     assert controller.enhance_requests == 0
 
 
+async def test_enhance_image_bypasses_continuous_caption_budget_and_camera_scope(controller, tmp_path):
+    from aikey.caption_budget import CaptionBudget
+    from test_continuous_admission import MutableRegistry, policy
+
+    caption_cam = "caption-camera-fixture"
+    non_caption_cam = "non-caption-camera-fixture"
+    options = config(controller)
+    options["controller"] = {"protect_version": "7.3.68"}
+    options["worker"].update(callback_mode="enabled", request_mp4_exports=True,
+                             continuous=policy(tmp_path))
+    budget = CaptionBudget(tmp_path)
+    for i in range(12):
+        budget.reserve(f"{i:064x}", f"{i:064x}", caption_cam, frozenset({caption_cam}))
+    worker = JobProcessor(options, tmp_path, camera_registry=MutableRegistry(caption_cam))
+    try:
+        for idx, cam in enumerate((non_caption_cam, caption_cam)):
+            obj = f"object-fixture-{idx}"
+            item = {"command": "enhanceImage", "payload": {
+                "reqUrl": f"/internal/aiprocessors/image/{IMAGE}?type=face&camera={cam}&smartDetectObject={obj}",
+                "resUrl": "/internal/aiprocessors/image/enhanced",
+                "imageId": IMAGE, "type": "face", "camera": cam, "smartDetectObject": obj}}
+            result = await worker.handle(item)
+            assert result["result"]["enhanced"] is True
+        assert worker.captions["admitted"] == 0
+    finally:
+        await worker.stop()
+
+
+
 async def test_redirects_are_never_followed(controller, tmp_path):
     controller.enhancer_reply = (302, b"")
     worker = JobProcessor(config(controller), tmp_path)
@@ -308,3 +337,22 @@ async def test_redirects_are_never_followed(controller, tmp_path):
     finally:
         await worker.stop()
     assert controller.uploads == []
+
+
+@pytest.mark.parametrize("server_url", [
+    "http://169.254.169.254:8180",
+    "http://0.0.0.0:8180",
+    "http://[fe80::1]:8180",
+    "http://[2002:0808:0808::1]:8180",
+    "http://@127.0.0.1:8180",
+    "http://127.0.0.1:0",
+    "http://127.0.0.1:99999",
+    "http://127.0.0.1:abc",
+    "http://127.0.0.1:8180\r\n",
+    "http://[127.0.0.1",
+])
+def test_face_enhancement_rejects_unsafe_or_malformed_server_urls(server_url):
+    from aikey.face_policy import FacePolicyError, enhancement_policy
+
+    with pytest.raises(FacePolicyError, match="local HTTP server"):
+        enhancement_policy({"server": server_url})

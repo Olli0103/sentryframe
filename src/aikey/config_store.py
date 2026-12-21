@@ -47,9 +47,14 @@ _IMMUTABLE_PATHS = {
     ("device", "management_username"),
     ("device", "management_password_file"),
     ("controller", "ca_file"),
+    ("controller", "search_ca_file"),
     ("controller", "trust_ref"),
     ("controller", "search_trust_ref"),
     ("database", "password_file"),
+    ("embeddings", "model_path"),
+    ("worker", "ffmpeg_path"),
+    ("worker", "continuous", "web_trust_file"),
+    ("worker", "continuous", "web_cert_file"),
 }
 
 
@@ -88,9 +93,13 @@ def _revision(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def _at(value: dict[str, Any], path: tuple[str, str]) -> Any:
-    section = value.get(path[0])
-    return section.get(path[1]) if isinstance(section, dict) else None
+def _at(value: dict[str, Any], path: tuple[str, ...]) -> Any:
+    current: Any = value
+    for key in path:
+        if not isinstance(current, dict):
+            return None
+        current = current.get(key)
+    return current
 
 
 def _write_only(path: tuple[str, ...]) -> bool:
@@ -698,6 +707,7 @@ class ConfigurationStore:
             current_revision = _revision(current_content)
             if current_revision != expected_revision:
                 raise RevisionConflict("Configuration changed since it was read")
+            self._require_history_dir()
             target_path = self.history_dir / f"{target_revision}.json"
             target_content, target = self._read(target_path)
             if _revision(target_content) != target_revision:
@@ -707,6 +717,8 @@ class ConfigurationStore:
             self._archive(current_content)
             self._replace(target_content)
             persisted, persisted_checked = self._read(self.path)
+            if _revision(persisted) != target_revision:
+                raise ConfigurationStoreError("Configuration replacement could not be verified")
             return ConfigurationSnapshot(_revision(persisted), _public(persisted_checked))
 
     def preview_inference(self, expected_revision: str,
@@ -1047,10 +1059,16 @@ class ConfigurationStore:
         # to this config on the host; a host path is checked directly.
         for candidate in (Path(reference), self.path.parent / Path(reference).name):
             try:
-                metadata = candidate.lstat()
+                fd = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             except OSError:
                 continue
-            if stat.S_ISREG(metadata.st_mode) and metadata.st_size > 0:
+            try:
+                metadata = os.fstat(fd)
+            finally:
+                os.close(fd)
+            if (stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid()
+                    and not (metadata.st_mode & 0o077) and metadata.st_nlink == 1
+                    and metadata.st_size > 0):
                 return True
         return False
 
@@ -1085,6 +1103,7 @@ class ConfigurationStore:
                     or not hmac.compare_digest(revision, expected_revision)
                     or revision != journal["to"]):
                 raise RevisionConflict("Configuration changed since it was read")
+            self._require_history_dir()
             target_path = self.history_dir / f"{journal['from']}.json"
             target_content, target = self._read(target_path)
             if _revision(target_content) != journal["from"]:
@@ -1202,10 +1221,36 @@ class ConfigurationStore:
             if (previous.get(reference) and previous.get(reference)==candidate.get(reference)
                     and any(previous.get(k)!=candidate.get(k) for k in fields)):
                 raise UnsafeConfigurationChange('Reviewed controller destination changes require the device workflow')
+        prev_search = before.get("search") if isinstance(before.get("search"), dict) else {}
+        cand_search = after.get("search") if isinstance(after.get("search"), dict) else {}
+        prev_nl, cand_nl = prev_search.get("nl_parser"), cand_search.get("nl_parser")
+        if isinstance(prev_nl, dict) and isinstance(cand_nl, dict):
+            retained = prev_nl.get("api_key_file")
+            if (retained and retained == cand_nl.get("api_key_file")
+                    and any(prev_nl.get(k) != cand_nl.get(k) for k in ("provider", "base_url"))):
+                raise UnsafeConfigurationChange(
+                    "Credential destination changes require a role-specific write-only operation")
+        prev_worker = before.get("worker") if isinstance(before.get("worker"), dict) else {}
+        cand_worker = after.get("worker") if isinstance(after.get("worker"), dict) else {}
+        prev_cont, cand_cont = prev_worker.get("continuous"), cand_worker.get("continuous")
+        if isinstance(prev_cont, dict) and isinstance(cand_cont, dict):
+            retained = prev_cont.get("api_key_file")
+            if (retained and retained == cand_cont.get("api_key_file")
+                    and (previous.get("host") != candidate.get("host")
+                         or any(prev_cont.get(k) != cand_cont.get(k)
+                                for k in ("web_trust_file", "web_cert_file")))):
+                raise UnsafeConfigurationChange(
+                    "Credential destination changes require a role-specific write-only operation")
 
     def _assert_immutable(self, before: dict[str, Any], after: dict[str, Any]) -> None:
-        changed = [".".join(path) for path in sorted(_IMMUTABLE_PATHS)
-                   if _at(before, path) != _at(after, path)]
+        before_policy = (before.get("worker") or {}).get("continuous")
+        after_policy = (after.get("worker") or {}).get("continuous")
+        continuous_transition = not isinstance(before_policy, dict) or not isinstance(after_policy, dict)
+        changed = [
+            ".".join(path) for path in sorted(_IMMUTABLE_PATHS)
+            if not (continuous_transition and path[:2] == ("worker", "continuous"))
+            and _at(before, path) != _at(after, path)
+        ]
         if changed:
             raise UnsafeConfigurationChange(
                 "Identity and credential locations require a separate migration: " + ", ".join(changed)
@@ -1280,13 +1325,21 @@ class ConfigurationStore:
                 "Embedding profile changes require an explicit search-index migration"
             )
 
+    def _require_history_dir(self) -> None:
+        try:
+            metadata = self.history_dir.lstat()
+        except OSError as exc:
+            raise ConfigurationStoreError("Cannot read a valid regular configuration file") from exc
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            raise ConfigurationStoreError("Configuration history directory is unsafe")
+
     def _read(self, path: Path) -> tuple[bytes, dict[str, Any]]:
         try:
             content = self._read_regular_bytes(path, _MAX_CONFIG_BYTES)
             raw = json.loads(content)
             if not isinstance(raw, dict):
                 raise ValueError
-            checked = validate_config(raw, base=path.parent)
+            checked = validate_config(raw, base=self.path.parent)
             return content, checked
         except (ConfigError, OSError, UnicodeError, ValueError, TypeError) as exc:
             raise ConfigurationStoreError("Cannot read a valid regular configuration file") from exc

@@ -81,7 +81,8 @@ def _read_private(path: Path, limit: int) -> bytes:
     try:
         with os.fdopen(fd, "rb") as handle:
             meta = os.fstat(handle.fileno())
-            if not stat.S_ISREG(meta.st_mode) or meta.st_mode & 0o077:
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
+                    or meta.st_mode & 0o077 or meta.st_nlink != 1):
                 raise InventoryError("Inventory credential or trust file must be private")
             if meta.st_size > limit:
                 raise InventoryError("Inventory credential or trust file is too large")
@@ -243,7 +244,7 @@ def _trusted_web(host: str, trust_file: Path, cert_file: Path) -> tuple[ssl.SSLC
                 or not certificate.not_valid_before_utc <= datetime.now(timezone.utc)
                 <= certificate.not_valid_after_utc):
             raise ValueError
-    except (UnicodeError, ssl.SSLError, ValueError) as exc:
+    except (UnicodeError, ssl.SSLError, ValueError, x509.InvalidVersion) as exc:
         raise InventoryError("Pinned web certificate does not match trust or is expired") from exc
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_2

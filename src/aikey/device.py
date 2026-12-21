@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import secrets
 import ssl
+import stat
 import tempfile
 import time
 from typing import Awaitable, Callable
@@ -217,6 +218,7 @@ _REQUEST_AI_TARGET_CLASSES = {
     ":7968/on_demand_inference": "on_demand", ":7968/describe": "describe",
     ":7788/v1/models/second_verifier_mlabel/inference": "reverification",
     ":7445/generate-embeddings": "generate_embeddings",
+    ":7445/segment-video": "segment_video",
 }
 
 
@@ -644,11 +646,19 @@ class DeviceService:
             "supportLicensePlateRecognition": False,
             # Opt-in local enhancer; Protect stores its output separately (#23).
             "supportFaceEnhancement": self._face_enhancement_configured(),
-            # The local person re-ID model (deep understanding). Protect 7.3.70
-            # aggregates it into nvr aiFeatureFlag, and its settings page only
-            # shows Person second-stage verification while it is enabled.
-            "supportPersonReId": self._deep_mode_capable(),
+            # The local person re-ID model (deep understanding or basic-mode
+            # person_reid service). Protect aggregates it into nvr aiFeatureFlag.
+            "supportPersonReId": self._deep_mode_capable() or self._person_reid_configured(),
         }
+
+    def _person_reid_configured(self) -> bool:
+        """Basic/legacy person ReID service configured on a local HTTP server."""
+        from .person_reid import PersonReIDError, validate_config
+        try:
+            reid = validate_config(self.config.get("person_reid"))
+        except PersonReIDError:
+            return False
+        return bool(reid and isinstance(reid.get("server"), str) and reid["server"])
 
     def _deep_mode_capable(self) -> bool:
         """Local re-ID, E5 embeddings and an OpenAI-compatible local describer."""
@@ -734,15 +744,19 @@ class DeviceService:
         return status
 
     def _load_state(self) -> dict:
-        if not self.state_path.exists():
-            from .state_schema import CURRENT_SCHEMA
-            return {"schema": CURRENT_SCHEMA, "mac": self.mac, "adopted": False}
-        if self.state_path.is_symlink() or not self.state_path.is_file():
-            raise ValueError("State must be a regular file")
-        if self.state_path.stat().st_size > _MAX_STATE_BYTES:
-            raise ValueError("Device state is too large")
         from .state_schema import CURRENT_SCHEMA, check_schema, upgrade_state_file
-        state = _object_json(self.state_path.read_bytes())
+        try:
+            fd = os.open(self.state_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return {"schema": CURRENT_SCHEMA, "mac": self.mac, "adopted": False}
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_STATE_BYTES:
+                raise ValueError("State must be a small regular file")
+            raw = stream.read(_MAX_STATE_BYTES + 1)
+        if len(raw) > _MAX_STATE_BYTES:
+            raise ValueError("Device state is too large")
+        state = _object_json(raw)
         # A newer release's state is refused with its own message, never read (#24).
         if check_schema(state) < CURRENT_SCHEMA:
             state = upgrade_state_file(self.state_path)["state"]
@@ -774,6 +788,13 @@ class DeviceService:
             os.fsync(directory)
         finally:
             os.close(directory)
+
+    def _save_state_or_rollback(self, previous_state: dict) -> None:
+        try:
+            self._save_state()
+        except Exception:
+            self._state = previous_state
+            raise
 
     def _password_matches(self, username: str, password: str) -> bool:
         if not isinstance(username, str) or not isinstance(password, str):
@@ -880,6 +901,9 @@ class DeviceService:
             flags.update({"supportDeepMode": True, "supportVlm": True,
                           "aiMode": self._state.get("ai_mode", "basic"),
                           "describeConfigHash": self._state.get("describe_config_hash", "")})
+        else:
+            flags.update({"supportDeepMode": False, "supportVlm": False, "aiMode": "basic"})
+            flags.pop("describeConfigHash", None)
         return {"type": self.device.get("model", "UP-AI-KEY"), "sysid": self.device.get("sysid", "0xa5f0"),
                 "version": self.device.get("firmware_version", "2.2.8"), "mac": self.mac,
                 "uptime": int(time.monotonic() - self._started_at), "poeType": self.device.get("poe_type", "unknown"),
@@ -974,9 +998,10 @@ class DeviceService:
             except CommandFailure as exc:
                 self._adoption_result("already_adopted")
                 return web.json_response({"error": str(exc)}, status=exc.code)
+            previous_state = deepcopy(self._state)
             self._state["management"] = management
             try:
-                self._save_state()
+                self._save_state_or_rollback(previous_state)
             except Exception:
                 self._adoption_result("state_error")
                 raise
@@ -1220,7 +1245,16 @@ class DeviceService:
                 _increment(self._recognize_diagnostics[f"matching_{field}_result_code_counts"], code_bucket)
             response = encode_message({"id": request_id, "type": "response", "timestamp": int(time.time() * 1000),
                                        "error": error, "errorCode": code}, result)
-            self._completed[request_id] = (digest, response)
+            cached_response = response
+            if action == "changeUserPassword" and code == 0 and isinstance(result, dict):
+                # The wire contract echoes the request (including password
+                # fields); never retain that body in the in-memory replay cache.
+                username = result.get("username")
+                cached_response = encode_message(
+                    {"id": request_id, "type": "response", "timestamp": int(time.time() * 1000),
+                     "error": error, "errorCode": code},
+                    {"username": username} if isinstance(username, str) else {})
+            self._completed[request_id] = (digest, cached_response)
             while len(self._completed) > 128:
                 self._completed.popitem(last=False)
             future.set_result(response)
@@ -1390,6 +1424,10 @@ class DeviceService:
                 raise ContractError("Invalid timeoutMs")
             if "resUrl" in body and body["resUrl"] is not None:
                 _text(body["resUrl"], "resUrl", 2048)
+            if (target == ":7968/on_demand_inference"
+                    and "continuous" in self.config.get("worker", {})
+                    and not self._continuous_controller_verified()):
+                raise CommandFailure(95, "Controller version is not verified for continuous captions")
             from .worker import WorkerError
             self._active_admissions += 1
             try:
@@ -1518,8 +1556,9 @@ class DeviceService:
             if mode not in ("basic", "deep") or (mode == "deep" and not self._deep_mode_capable()):
                 raise ContractError("Unsupported AI mode")
             async with self._lock:
+                previous_state = deepcopy(self._state)
                 self._state["ai_mode"] = mode
-                self._save_state()
+                self._save_state_or_rollback(previous_state)
             return body
         if action == "changeDescribePrompts":
             # 7.3.70 syncDescribePrompts: per object-type combination, the
@@ -1532,9 +1571,10 @@ class DeviceService:
             except (DeepModeError, ValueError) as exc:
                 raise ContractError("Unsupported describe prompts") from exc
             async with self._lock:
+                previous_state = deepcopy(self._state)
                 save_prompts(self.state_dir, prompts, config_hash)
                 self._state["describe_config_hash"] = config_hash
-                self._save_state()
+                self._save_state_or_rollback(previous_state)
             return {"configHash": config_hash}
         if action == "changeAiInferAgentSettings":
             # Protect 7.3.70 updateAiSettings pushes which engines the AI Key
@@ -1549,8 +1589,9 @@ class DeviceService:
                                                or not re.fullmatch(r"[A-Za-z]{2}", region))):
                 raise ContractError("Unsupported AI infer agent settings")
             async with self._lock:
+                previous_state = deepcopy(self._state)
                 self._state["ai_infer_agent_settings"] = deepcopy(body)
-                self._save_state()
+                self._save_state_or_rollback(previous_state)
             return body
         if action == "updateLcmSettings":
             # Front-display settings Protect pushes on connect (7.3.68/7.3.70):
@@ -1565,20 +1606,31 @@ class DeviceService:
                                                         for v in night.values())))):
                 raise ContractError("Unsupported display settings")
             async with self._lock:
+                previous_state = deepcopy(self._state)
                 self._state["display"] = deepcopy(body)
-                self._save_state()
+                self._save_state_or_rollback(previous_state)
             return body
         if action in {"setConsoleInfo", "setInfo", "updateTimezone", "changeUserPassword"}:
             if action == "changeUserPassword":
                 await self._await_factory_confirmation(body, _connection)
             async with self._lock:
+                previous_state = deepcopy(self._state)
                 if action == "setConsoleInfo":
                     if not isinstance(body.get("controller"), dict):
                         raise ContractError("controller object required")
                     allowed = {"consoleName", "id", "protectVersion", "supportsDbCredential"}
-                    if set(body["controller"]) - allowed:
+                    controller_info = body["controller"]
+                    if set(controller_info) - allowed:
                         raise ContractError("Unsupported controller info fields")
-                    self._state["console_info"] = _finite_json(body["controller"])
+                    validated_info = {}
+                    for field in ("consoleName", "id", "protectVersion"):
+                        if field in controller_info:
+                            validated_info[field] = _text(controller_info[field], field, 256)
+                    if "supportsDbCredential" in controller_info:
+                        if type(controller_info["supportsDbCredential"]) is not bool:
+                            raise ContractError("Invalid supportsDbCredential")
+                        validated_info["supportsDbCredential"] = controller_info["supportsDbCredential"]
+                    self._state["console_info"] = validated_info
                     _, evidence = classify_controller_version(
                         self._state["console_info"].get("protectVersion"))
                     if evidence in {"unknown", "unrecognized_format"}:
@@ -1611,13 +1663,11 @@ class DeviceService:
                     previous_state = deepcopy(self._state)
                     self._state["credential"] = {"username": username, "salt": salt.hex(), "hash": hashed.hex()}
                     self._state.pop("factory_enrollment_used", None)
-                    try:
-                        self._save_state()
-                    except Exception:
-                        self._state = previous_state
-                        raise
+                    self._save_state_or_rollback(previous_state)
+                    # The controller compatibility contract echoes this request
+                    # body; the replay cache below retains only a redacted ack.
                     return body
-                self._save_state()
+                self._save_state_or_rollback(previous_state)
             return body
         raise CommandFailure(95, f"Unsupported command: {action}")
 

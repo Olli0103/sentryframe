@@ -40,6 +40,8 @@ MODEL = "multilingual-e5-small"
 DIMENSIONS = 384
 PROFILE = "e5-session-v1"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_WS_HEARTBEAT_S = 30
+_QUERY_DEADLINE_S = 25
 
 
 class EmbeddingError(RuntimeError):
@@ -256,7 +258,7 @@ def _png_to_jpeg(data: bytes) -> bytes:
                 raise ImageSearchError("format")
             out = BytesIO()
             picture.convert("RGB").save(out, format="JPEG", quality=92)
-    except (OSError, ValueError):
+    except (OSError, ValueError, Image.DecompressionBombError):
         raise ImageSearchError("format") from None
     return out.getvalue()
 
@@ -486,7 +488,8 @@ def resolve_nl_time_window(text: str, now_ms: int, zone: str = "UTC") -> dict[st
 
     # 1b. Explicit digits ("at 7pm", "around 7:30 pm", "at 19:00", "8pm") -> target +/- 30 min
     explicit = (
-        re.search(r"\b(?:at|around|about)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b", lowered)
+        re.search(r"\b(?:at|around|about)\s+(\d{1,2}):(\d{2})\s*(am|pm)?\b", lowered)
+        or re.search(r"\b(?:at|around|about)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", lowered)
         or re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", lowered)
     )
     if explicit and (explicit.group(3) is not None or explicit.group(2) is not None):
@@ -699,14 +702,15 @@ class NLQueryParser:
                 "store": False,
                 "stream": False,
                 "max_output_tokens": 256,
-                "temperature": 0,
             }
+            if model.startswith("gpt-6-luna"):
+                # Same reasoning-token trap as captions, with only 256 tokens.
+                payload["reasoning"] = {"effort": "none"}
         elif provider == "anthropic":
             payload = {
                 "model": model,
                 "system": system_prompt,
                 "max_tokens": 256,
-                "temperature": 0,
                 "messages": [{"role": "user", "content": user}],
             }
         elif provider == "ollama":
@@ -852,8 +856,10 @@ class SearchService:
     def _timezone(self) -> str:
         """The console's timezone, as Protect sent it with updateTimezone."""
         try:
-            zone = json.loads((self.state_dir / "device-state.json").read_text()).get("timezone")
-        except (OSError, ValueError, AttributeError):
+            from .startup_configuration import read_snapshot
+            raw, _ = read_snapshot(self.state_dir / "device-state.json", limit=65536)
+            zone = json.loads(raw).get("timezone")
+        except (OSError, ValueError, UnicodeError, AttributeError):
             zone = None
         return zone if isinstance(zone, str) and re.fullmatch(r"[A-Za-z0-9_+\-/]{1,64}", zone) else "UTC"
 
@@ -875,14 +881,21 @@ class SearchService:
             port = None
         if (parsed is None or parsed.scheme != "https" or parsed.hostname != controller.get("host")
                 or port != int(controller.get("media_port", 7444))
-                or parsed.username or parsed.password or parsed.query or parsed.fragment
-                or not parsed.path.startswith("/internal/files/") or ".." in parsed.path
+                or parsed.username is not None or parsed.password is not None
+                or parsed.query or parsed.fragment
+                or not parsed.path.startswith("/internal/files/")
+                or ".." in parsed.path or "%" in parsed.path or "\\" in parsed.path
+                or "%" in uri or "\\" in uri
                 or any(char.isspace() for char in uri)):
             raise ImageSearchError("uri")
         if self._media_session is None or self._media_session.closed:
-            self._media_session = aiohttp.ClientSession(connector=VerifiedConnector(
-                ssl_context=self.media_ssl_context or ssl.create_default_context(),
-                expected_fingerprint=controller.get("expected_fingerprint")))
+            self._media_session = aiohttp.ClientSession(
+                connector=VerifiedConnector(
+                    ssl_context=self.media_ssl_context or ssl.create_default_context(),
+                    expected_fingerprint=controller.get("expected_fingerprint")),
+                trust_env=False,
+                cookie_jar=aiohttp.DummyCookieJar(),
+            )
         headers = {"x-ident": self._mac().upper(), "x-type": "UP-AI-KEY", "x-sysid": "0xa5f0"}
         try:
             async with self._media_session.get(uri, headers=headers, allow_redirects=False,
@@ -993,6 +1006,12 @@ class SearchService:
                 raise EmbeddingError("Search controller TLS must verify certificates")
             if not self.ssl_context.check_hostname and not self._fingerprint():
                 raise EmbeddingError("Search controller TLS requires hostname verification or an explicit pin")
+        if self.media_ssl_context is not None:
+            if self.media_ssl_context.verify_mode != ssl.CERT_REQUIRED:
+                raise EmbeddingError("Search media TLS must verify certificates")
+            media_pin = self.config.get("controller", {}).get("expected_fingerprint")
+            if not self.media_ssl_context.check_hostname and not media_pin:
+                raise EmbeddingError("Search media TLS requires hostname verification or an explicit pin")
         self._check_profile()
 
     async def start(self) -> None:
@@ -1032,7 +1051,10 @@ class SearchService:
             expected_fingerprint=self._fingerprint(),
         )
         self._session = aiohttp.ClientSession(
-            connector=connector, timeout=aiohttp.ClientTimeout(total=None, sock_connect=10),
+            connector=connector,
+            timeout=aiohttp.ClientTimeout(total=None, sock_connect=10),
+            trust_env=False,
+            cookie_jar=aiohttp.DummyCookieJar(),
         )
         try:
             while not self._stopping.is_set():
@@ -1040,7 +1062,7 @@ class SearchService:
                     await self.pin_revision()
                     async with self._session.ws_connect(
                         self._url(), headers={"x-ident": self._mac()}, protocols=("ucp4",),
-                        heartbeat=30, max_msg_size=MAX_RESPONSE_BYTES,
+                        heartbeat=_WS_HEARTBEAT_S, max_msg_size=MAX_RESPONSE_BYTES,
                     ) as websocket:
                         self.status.update(connected=True, last_error=None)
                         await websocket.send_bytes(encode_message(
@@ -1050,11 +1072,25 @@ class SearchService:
                         async for incoming in websocket:
                             if incoming.type == aiohttp.WSMsgType.BINARY:
                                 try:
-                                    reply = await self.handle_message(incoming.data)
+                                    reply = await asyncio.wait_for(
+                                        self.handle_message(incoming.data), timeout=_QUERY_DEADLINE_S)
                                 except ContractError:
                                     # One undecodable frame must not drop the query channel.
                                     self.status["ignored_frames"] += 1
                                     continue
+                                except TimeoutError:
+                                    try:
+                                        header = decode_message(incoming.data).header
+                                    except ContractError:
+                                        self.status["ignored_frames"] += 1
+                                        continue
+                                    request_id = header.get("id")
+                                    reply = (encode_message(
+                                        {"id": request_id, "type": "response",
+                                         "timestamp": int(time.time() * 1000),
+                                         "error": "Query timed out", "errorCode": 1}, {})
+                                        if header.get("type") == "request"
+                                        and isinstance(request_id, str) and request_id else None)
                                 if reply is not None:
                                     await websocket.send_bytes(reply)
                             elif incoming.type == aiohttp.WSMsgType.ERROR:
@@ -1094,7 +1130,8 @@ class SearchService:
                 # Deep-mode session search (7.3.70 encodeSessionSearchQuery)
                 # asks for a 384-value E5 query vector next to basic CLIP.
                 from .embedding_profile import ensure_session_embedding_profile
-                ensure_session_embedding_profile(self.state_dir, self.embeddings.identity)
+                await asyncio.to_thread(ensure_session_embedding_profile, self.state_dir,
+                                        self.embeddings.identity)
                 self.status["session_encoder_revision"] = self.embeddings.identity.get("revision")
                 from .embedding_profile import _with_fingerprint
                 self.status["session_encoder_profile_fingerprint"] = _with_fingerprint(self.embeddings.identity)["fingerprint"]
@@ -1151,7 +1188,7 @@ class SearchService:
             failures[exc.category] = failures.get(exc.category, 0) + 1
             reply.update(error="Image search failed", errorCode=1)
             result = {}
-        except EmbeddingError as exc:
+        except (EmbeddingError, EmbeddingProfileError) as exc:
             record_query(self.status, "text", "text_failed")
             self.status["query_failures"] += 1
             reply.update(error=str(exc), errorCode=1)

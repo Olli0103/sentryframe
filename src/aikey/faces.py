@@ -30,7 +30,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .provider_http import provider_opener
-from .provider_network import ProviderAddressError, checked_addresses, validate_provider_host
+from .provider_network import ProviderAddressError, checked_addresses
 from .protocol import _json_object
 from .model_work_fence import ModelWorkFence, ModelWorkFenceError
 
@@ -114,7 +114,7 @@ def checked_match_policy(match_policy=_ABSENT):
 
 def policy_options(config):
     section = config.get("faces", {})
-    if not isinstance(section, dict):
+    if not isinstance(section, dict) or set(section) - {"match_policy"}:
         raise FaceStoreError("face_match_policy_invalid")
     return {"match_policy": section["match_policy"]} if "match_policy" in section else {}
 
@@ -386,8 +386,8 @@ class FaceStore:
             threshold, margin = self.match_policy
             accepted = (scores and scores[0][1] >= threshold and
                         (len(scores) == 1 or scores[0][1] - scores[1][1] >= margin))
-            return (scores[0][0] if accepted else None,
-                    [(name, round(score, 4)) for name, score in scores[:3]])
+            candidates = [(name, round(score, 4)) for name, score in scores if score >= threshold][:3]
+            return (scores[0][0] if accepted else None, candidates)
         return (scores[0][0] if scores else None), [(name, round(score, 4)) for name, score in scores[:3]]
 
 
@@ -416,20 +416,12 @@ def _validate_store(data):
 
 
 def _private_server(url: str) -> str:
-    import ipaddress
-    if not isinstance(url, str):
+    from .face_policy import is_local_http_url
+    if not is_local_http_url(url):
         raise FaceStoreError("face_server_must_be_local")
     try:
         parsed = urlsplit(url)
-        validate_provider_host(parsed.hostname, authority=parsed.netloc)
-        address = ipaddress.ip_address(parsed.hostname or "")
         port = parsed.port or 80
-        if (parsed.scheme != 'http' or not (address.is_loopback or address.is_private)
-                or parsed.username is not None or parsed.password is not None
-                or parsed.path not in ('', '/') or parsed.query or parsed.fragment
-                or parsed.port == 0 or not 1 <= port <= 65535
-                or any(c.isspace() or c in '\\%' for c in url)):
-            raise ValueError
         checked_addresses(parsed.hostname, port,
                           [{'hostname': parsed.hostname, 'host': parsed.hostname, 'port': port}])
     except (ProviderAddressError, ValueError, TypeError) as exc:
