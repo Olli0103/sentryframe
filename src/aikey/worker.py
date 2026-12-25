@@ -285,6 +285,14 @@ _CAPTION_LANE_OPERATIONS = frozenset({"recognizeKeyFrames", "describe", "describ
                                       "sessionDescribe"})
 
 
+def _is_caption_job(operation: str, payload: dict | None = None) -> bool:
+    """Whether a job waits for the vision model and belongs in the caption lane."""
+    body = payload if isinstance(payload, dict) else {}
+    if operation in _CAPTION_LANE_OPERATIONS:
+        return operation != "describeImage" or body.get("_describe") is True
+    return operation == "recognizeFaces" and body.get("_caption") is True
+
+
 class _PriorityGate:
     """At most ``capacity`` holders; a lower priority number is served first, FIFO within one."""
 
@@ -509,6 +517,28 @@ def _with_interval(url, start, end):
     query = "&".join(f"start={start}" if p.startswith("start=") else f"end={end}" if p.startswith("end=")
                      else p for p in parts)
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, ""))
+
+
+def _select_face_window(chosen_timestamps, start, end, window_ms):
+    """Select one bounded export window covering the most face timestamps."""
+    best = None
+    for anchor in sorted(set(chosen_timestamps)):
+        window_start = max(start, min(anchor, end - window_ms))
+        window_end = min(end, window_start + window_ms)
+        covered = [ts for ts in chosen_timestamps if window_start <= ts <= window_end]
+        count = len(covered)
+        score = (count, -window_start)
+        if best is None or score > best[0]:
+            best = (score, window_start, window_end, covered)
+    _, window_start, window_end, covered = best
+    if covered:
+        first, last = min(covered), max(covered)
+        slack = max(0, window_ms - (last - first))
+        centered_start = max(start, min(first - slack // 2, end - window_ms))
+        centered_end = min(end, centered_start + window_ms)
+        if centered_start <= first and last <= centered_end:
+            return centered_start, centered_end
+    return window_start, window_end
 
 
 def _mp4_export_interval(url):
@@ -1869,12 +1899,13 @@ class JobProcessor:
         return callback, [("video", self._mp4_export_url(original_media))]
 
     def _normalize_faces(self, command):
-        """A recognition task with faceMeta, answered only by local face processing.
+        """A recognition task with faceMeta or personMeta.
 
         Protect 7.3.60 adds faceMeta when the camera is in the AI Key's
         faceRecognitionSettings and saves a ``face`` multipart part of the RAM
-        callback (saveFaceRecognition). No frame or crop goes to the vision
-        provider; captions for the same task are not produced here.
+        callback (saveFaceRecognition). Face crops stay local; continuous
+        ``postVLM: true`` tasks send full frames to the vision provider and
+        include the description in the existing ``ram`` callback part.
         """
         body = command["payload"]
         required = {"reqUrl", "resUrl", "ramType", "camera", "event", "channel", "start", "end",
@@ -1890,9 +1921,19 @@ class JobProcessor:
                 or body["type"] != "rotating" or body["mute"] is not True
                 or body["format"] not in {"ubv", "mp4"} or body["createEvent"] is not False
                 or any(type(body[key]) is not int for key in ("start", "end"))
-                or not 0 <= body["start"] < body["end"] <= 2 ** 53 - 1
-                or body["end"] - body["start"] > self.max_video_duration_ms):
+                or not 0 <= body["start"] < body["end"] <= 2 ** 53 - 1):
             raise WorkerError("recognizeKeyFrames is limited to captioned, muted target-camera video")
+        source_span = (max(self.max_video_duration_ms, _BASIC_CAPTION_SOURCE_SPAN_MS)
+                       if self.continuous else self.max_video_duration_ms)
+        if body["end"] - body["start"] > source_span:
+            raise WorkerError("recognizeKeyFrames video exceeds configured duration bound")
+        will_caption = (self.continuous and body.get("postVLM") is True
+                        and self.camera_registry.allows(body["camera"]))
+        moments = body["keyMoments"]
+        if will_caption and (not isinstance(moments, list) or not 1 <= len(moments) <= 128
+                             or any(type(value) is not int or not body["start"] <= value <= body["end"]
+                                    for value in moments)):
+            raise WorkerError("recognizeKeyFrames requires at most 128 integer timestamps inside the video")
         # Face regions come from faceMeta. Without them, Protect sends person
         # regions (personMeta, 26 Sep Camera J) and the Key finds the face in
         # each person and links it to that person's tracker.
@@ -1912,6 +1953,21 @@ class JobProcessor:
         if not chosen:
             raise WorkerError("faceMeta has no regions inside the export")
         callback, media = self._recognize_media(body)
+        window = None
+        if body["end"] - body["start"] > self.max_video_duration_ms:
+            # Validate the complete original export and every region before
+            # deriving one bounded window. Retain the original input in the
+            # fingerprint so changing a discarded region still conflicts.
+            window_ms = min(self.max_video_duration_ms, _DESCRIBE_EXPORT_SPAN_MS)
+            window_start, window_end = _select_face_window(
+                [ts for ts, _, _ in chosen.values()], body["start"], body["end"], window_ms)
+            window = [window_start, window_end]
+            chosen = {tracker: value for tracker, value in chosen.items()
+                      if window_start <= value[0] <= window_end}
+            body["_face_window"] = window
+            media = [(kind, _with_interval(url, window_start, window_end))
+                     for kind, url in media]
+        chosen_timestamps = [ts for ts, _, _ in chosen.values()]
         faces = sorted(chosen.items(), key=lambda item: -item[1][2])[:self.faces["max_faces"]]
         body["_faces"] = [[_PERSON_FACE_OFFSET + tracker if linked else tracker, ts, coord,
                            tracker if linked else None]
@@ -1923,18 +1979,35 @@ class JobProcessor:
             # (26 Sep: 65 AI Key faces in 65 singleton groups). Answer the task
             # with no faces and fetch no video (#20).
             body["_faces"] = []
-            self.faces["counts"]["skipped_native_face_camera"] += 1
         if body["camera"] in self.index_cameras:
             # The same task is the camera's only key-moment task: without its
             # search tags a face camera never gets Find Anything rows (G6, #1).
             # They go in the ram part of the same callback (saveEventTagging).
-            body["_index"] = self._index_targets(body)
+            targets = self._index_targets(body)
+            if window is not None:
+                targets = [target for target in targets if window[0] <= target[1] <= window[1]]
+            body["_index"] = targets
         normalized = {"operation": "recognizeFaces", "payload": body, "callback": callback,
                       "callbackKind": "face", "media": media}
         fingerprint = hashlib.sha256(_json(normalized)).hexdigest()
+        if will_caption:
+            caption_moments = sorted(set(moments))
+            if window is not None:
+                caption_moments = [ts for ts in caption_moments if window[0] <= ts <= window[1]]
+            if not caption_moments:
+                fallback = set(chosen_timestamps)
+                fallback.update(target[1] for target in body.get("_index", []))
+                if window is not None:
+                    fallback = {ts for ts in fallback if window[0] <= ts <= window[1]}
+                caption_moments = sorted(fallback)
+            if caption_moments:
+                body["_caption"] = True
+                body["_caption_moments"] = caption_moments
         job_id = self._operation_job_id("recognizeFaces", body, fingerprint)
+        timeout = (min(self.timeout_s, max(60, self.caption_timeout_s))
+                   if body.get("_caption") is True else min(self.timeout_s, 60))
         return (job_id, fingerprint, "recognizeFaces", body, callback, "face",
-                media, min(self.timeout_s, 60))
+                media, timeout)
 
     def _read_scope_reservation(self, scope=None):
         if scope is None:
@@ -2075,7 +2148,9 @@ class JobProcessor:
 
     def _admit_current(self, normalized, deadline):
         job_id, fingerprint, operation, body, callback, kind, media, budget = normalized
-        if (self.continuous and operation not in _LOCAL_OPERATIONS
+        captions_job = (operation not in _LOCAL_OPERATIONS
+                        or (operation == "recognizeFaces" and body.get("_caption") is True))
+        if (self.continuous and captions_job
                 and not self.camera_registry.allows(body.get("camera", body.get("cameraId")))):
             raise WorkerError("Camera inventory changed before admission")
         previous = self._existing_job(normalized)
@@ -2096,7 +2171,7 @@ class JobProcessor:
                    deadline, future, admitted=time.monotonic())
         try:
             self._reserve_test_scope(job)
-            if self.caption_budget is not None and operation not in _LOCAL_OPERATIONS:
+            if self.caption_budget is not None and captions_job:
                 try:
                     receipt = self.caption_budget.reserve(job_id, fingerprint, body.get("camera", body.get("cameraId")),
                                                           self.camera_registry.allowed_ids)
@@ -2111,8 +2186,8 @@ class JobProcessor:
                 if not receipt.new:
                     raise WorkerError("Caption reservation exists without completed job")
                 self.captions["admitted"] += 1
-            self._queue.put_nowait((_QUEUE_PRIORITY.get(job.operation, 1),
-                                    next(self._sequence), job))
+            priority = 1 if _is_caption_job(job.operation, job.payload) else _QUEUE_PRIORITY.get(job.operation, 1)
+            self._queue.put_nowait((priority, next(self._sequence), job))
         except asyncio.QueueFull as exc:
             future.cancel()
             raise WorkerError("Worker queue is full") from exc
@@ -2159,7 +2234,9 @@ class JobProcessor:
     async def _admit_normalized(self, normalized):
         await self.start()
         job_id, fingerprint, operation, body, callback, kind, media, budget = normalized
-        if (self.continuous and operation not in _LOCAL_OPERATIONS
+        captions_job = (operation not in _LOCAL_OPERATIONS
+                        or (operation == "recognizeFaces" and body.get("_caption") is True))
+        if (self.continuous and captions_job
                 and not self.camera_registry.allows(body.get("camera", body.get("cameraId")))):
             raise WorkerError("Camera inventory changed before admission")
         previous = self._existing_job(normalized)
@@ -2260,7 +2337,7 @@ class JobProcessor:
             entry = await self._queue.get()
             try:
                 job = entry[-1]
-                if self._caption_lane is not None and job.operation in _CAPTION_LANE_OPERATIONS:
+                if self._caption_lane is not None and _is_caption_job(job.operation, job.payload):
                     heapq.heappush(self._caption_waiting, entry)
                     await self._run_caption_lane()
                 else:
@@ -2357,8 +2434,7 @@ class JobProcessor:
             if not job.future.done():
                 job.future.set_exception(WorkerError(message))
         finally:
-            if (job.operation in _CAPTION_LANE_OPERATIONS
-                    and (job.operation != "describeImage" or job.payload.get("_describe"))):
+            if _is_caption_job(job.operation, job.payload):
                 # Publish in job finish order, even after failure. Never carry a
                 # previous job's model forward when this job has no report.
                 model = job.reported_caption_model
@@ -2692,25 +2768,68 @@ class JobProcessor:
         decode_job = job
         faces_list = job.payload["_faces"]
         index_list = job.payload.get("_index") or []
-        if faces_list or index_list:
+        captioning = job.payload.get("_caption") is True
+        caption_moments = list(job.payload.get("_caption_moments") or []) if captioning else []
+        window = job.payload.get("_face_window")
+        if window is not None:
+            faces_list = [face for face in faces_list if window[0] <= face[1] <= window[1]]
+            index_list = [target for target in index_list if window[0] <= target[1] <= window[1]]
+            if captioning:
+                caption_moments = [ts for ts in caption_moments if window[0] <= ts <= window[1]]
+            payload = {**job.payload, "start": window[0], "end": window[1], "_faces": faces_list}
+            if "_index" in payload:
+                payload["_index"] = index_list
+            if captioning:
+                payload["_caption_moments"] = caption_moments
+            decode_job = replace(job, payload=payload)
+        if faces_list or index_list or caption_moments:
             (_, url), = job.media
-            anchors = [face[1] for face in faces_list] + [target[1] for target in index_list]
+            anchors = ([face[1] for face in faces_list]
+                       + [target[1] for target in index_list]
+                       + caption_moments)
             data, headers, url, narrowed = await JobProcessor._fetch_adaptive(
                 self, url, "video", anchors=anchors)
             if narrowed is not None:
-                eff_start, eff_end = _effective_media_window(headers, narrowed)
+                base_window = narrowed
+                eff_start, eff_end = _effective_media_window(headers, base_window)
+                window_changed = True
+                empty_error = "No key moments remain inside narrowed media window"
+            elif "start" in decode_job.payload and "end" in decode_job.payload:
+                base_window = (decode_job.payload["start"], decode_job.payload["end"])
+                eff_start, eff_end = _effective_media_window(headers, base_window)
+                window_changed = eff_start > base_window[0]
+                empty_error = "No key moments remain inside exported media window"
+            else:
+                base_window = None
+                eff_start, eff_end = None, None
+                window_changed = False
+                empty_error = "No key moments remain inside exported media window"
+            if window_changed:
                 kept_faces = [face for face in faces_list if eff_start <= face[1] <= eff_end]
                 kept_index = [target for target in index_list if eff_start <= target[1] <= eff_end]
-                skipped = (len(faces_list) - len(kept_faces)) + (len(index_list) - len(kept_index))
+                kept_caption = ([ts for ts in caption_moments if eff_start <= ts <= eff_end]
+                                if captioning else [])
+                skipped = ((len(faces_list) - len(kept_faces))
+                           + (len(index_list) - len(kept_index))
+                           + (len(caption_moments) - len(kept_caption)))
                 if skipped:
                     self.media_window_counts["skipped_moments"] += skipped
-                if not kept_faces and not kept_index:
-                    raise WorkerError("No key moments remain inside narrowed media window")
-                payload = {**job.payload, "start": narrowed[0],
+                if captioning and not kept_caption:
+                    kept_caption = sorted({face[1] for face in kept_faces}
+                                          | {target[1] for target in kept_index})
+                if not kept_faces and not kept_index and not kept_caption:
+                    raise WorkerError(empty_error)
+                caption_moments = kept_caption
+                payload_start = narrowed[0] if narrowed is not None else eff_start
+                payload = {**decode_job.payload, "start": payload_start,
                            "_faces": kept_faces}
                 if "_index" in payload:
                     payload["_index"] = kept_index
-                decode_job = replace(job, payload=payload)
+                if captioning:
+                    payload["_caption_moments"] = kept_caption
+                decode_job = replace(decode_job, payload=payload)
+        if job.payload.get("camera") in self.faces.get("native", ()):
+            self.faces["counts"]["skipped_native_face_camera"] += 1
         if decode_job.payload["_faces"]:
             self.faces["counts"]["processed"] += 1
         for tracker, ts, coord, person in decode_job.payload["_faces"]:
@@ -2757,6 +2876,10 @@ class JobProcessor:
                 "timeElapsedMs": elapsed}
         summary = {"faces": len(snapshots), "matched": matched}
         ram = None
+        description = ""
+        infer_txt_ms = 0
+        tags, moments, ram_crops = [], [], []
+        tag_ms = 0
         if decode_job.payload.get("_index"):
             prepared = time.monotonic()
             tags, moments, crops = await self._index_objects(decode_job, data, headers, url)
@@ -2767,13 +2890,44 @@ class JobProcessor:
             moments = [moment for moment in moments
                        if "searchSnapshots" not in moment
                        or str(moment["searchSnapshots"][0]["trackerID"]) in kept]
-            ram = ({"cameraId": job.payload["camera"], "eventId": job.payload["event"],
-                    "description": "", "status": "success", "keyMomentsTags": moments,
-                    "thumbnailTags": tags, "inferBoxMs": 0,
-                    "inferTagMs": round((time.monotonic() - prepared) * 1000), "inferTxtMs": 0,
-                    "preProcessMs": 0, "timeElapsedMs": round((time.monotonic() - started) * 1000)},
-                   [(name, image) for name, image in crops if name in kept])
+            ram_crops = [(name, image) for name, image in crops if name in kept]
+            tag_ms = round((time.monotonic() - prepared) * 1000)
             summary.update(indexed=len(tags), snapshots=len(moments))
+        if captioning:
+            try:
+                sampled = sorted(set(caption_moments))
+                if len(sampled) > self.max_images:
+                    if self.max_images == 1:
+                        sampled = [sampled[len(sampled) // 2]]
+                    else:
+                        sampled = [sampled[index * (len(sampled) - 1) // (self.max_images - 1)]
+                                   for index in range(self.max_images)]
+                caption_images = []
+                for ts in sampled:
+                    frame = await self._video_frame(data, headers, url, decode_job, timestamp=ts)
+                    self._image_type(frame)
+                    caption_images.append(frame)
+                infer_started = time.monotonic()
+                description = await self._infer(caption_images, priority=1, caption_job=job)
+                infer_txt_ms = round((time.monotonic() - infer_started) * 1000)
+                summary["described"] = 1
+            except _IncompleteVisionResponse:
+                # An interrupted/invalid provider reply stays uncertain so the
+                # job is not retried or reported as a completed caption.
+                raise
+            except WorkerError:
+                # The local face result is already complete. An unavailable
+                # optional caption provider must not suppress its callback or
+                # turn into a false caption-success result.
+                description = ""
+                infer_txt_ms = 0
+        if description or decode_job.payload.get("_index"):
+            ram = ({"cameraId": job.payload["camera"], "eventId": job.payload["event"],
+                    "description": description, "status": "success", "keyMomentsTags": moments,
+                    "thumbnailTags": tags, "inferBoxMs": 0,
+                    "inferTagMs": tag_ms, "inferTxtMs": infer_txt_ms,
+                    "preProcessMs": 0, "timeElapsedMs": round((time.monotonic() - started) * 1000)},
+                   ram_crops)
         if self.callback_mode == "disabled":
             return {"status": "processed", "jobId": job.job_id, "callback": "disabled",
                     "result": summary}
