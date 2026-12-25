@@ -63,6 +63,31 @@ def test_full_profile_files_secrets_journals_identity_and_empty_dirs_restore_exa
     assert report["files"] == len(original)
 
 
+@pytest.mark.parametrize("present", [True, False])
+def test_legacy_flat_profile_absolute_reference_maps_only_to_archive_member(tmp_path, present):
+    root = source(tmp_path, "aikey")
+    key = root / "legacy-provider-key"
+    config_path = root / "config.json"
+    config = json.loads(config_path.read_text())
+    config["runtime"]["state_dir"] = "/state"
+    config["inference"] = {"api_key_file": str(key)}
+    atomic_private(config_path, json.dumps(config))
+    output = tmp_path / "legacy.tar"
+    revision = hashlib.sha256(config_path.read_bytes()).hexdigest()
+    if not present:
+        with pytest.raises(snapshot.SnapshotError, match="snapshot_required_state_missing"):
+            snapshot.backup(root, output, kind="aikey", expected_revision=revision)
+        assert not output.exists()
+        return
+    atomic_private(key, b"fictional-profile-relative-key")
+    report = snapshot.backup(root, output, kind="aikey", expected_revision=revision)
+    assert report["external_references"] == []
+    destination = tmp_path / "legacy-restored"
+    snapshot.restore(output, destination, expected_sha256=report["sha256"],
+                     expected_identity=report["identity"], expected_revision=revision)
+    assert (destination / key.name).read_bytes() == key.read_bytes()
+
+
 @pytest.mark.parametrize("field", ["sha256", "identity", "revision"])
 def test_wrong_archive_identity_revision_or_digest_refuses_before_destination(tmp_path, field):
     root, archive, report = saved(tmp_path, "aikey")
@@ -286,3 +311,45 @@ def test_complete_marker_table_beyond_old_twenty_thousand_limit_is_not_truncated
         actual = snapshot.inspect_archive(source, identity=report["identity"], revision=report["revision"])
     assert len(actual["files"]) == len(manifest["files"]) == report["files"] + 25000
     assert actual["files"][f"replay/{24999:064x}.json"] == manifest["files"][f"replay/{24999:064x}.json"]
+
+
+def split_source(tmp_path, external="/private/openai-api-key"):
+    root = source(tmp_path, "aikey")
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    for name in ("device.crt", "device.key", "identity.json", "controller-ca.pem",
+                 "management-password"):
+        if (root / name).exists():
+            (root / name).rename(state / name)
+    config = json.loads((root / "config.json").read_text())
+    config["runtime"]["state_dir"] = "/state/key5/state"
+    config["controller"]["ca_file"] = "/state/key5/state/controller-ca.pem"
+    config["controller"]["search_ca_file"] = "/state/key5/state/controller-search-ca.pem"
+    config["device"]["management_password_file"] = "/state/key5/state/management-password"
+    config["inference"] = {"api_key_file": external}
+    config["speech_to_text"] = {"api_key_file": external}
+    config["database"]["password_file"] = "/state/key5/database-password"
+    config["database"]["sslrootcert"] = "/state/key5/postgres-ca.crt"
+    atomic_private(root / "config.json", json.dumps(config))
+    atomic_private(root / "postgres-ca.crt", (state / "controller-ca.pem").read_bytes())
+    atomic_private(state / "controller-search-ca.pem", (state / "controller-ca.pem").read_bytes())
+    return root
+
+
+def test_split_profile_with_external_reference_backs_up_and_restores_without_secrets(
+        tmp_path):
+    root = split_source(tmp_path)
+    output = tmp_path / "split.tar"
+    revision = hashlib.sha256((root / "config.json").read_bytes()).hexdigest()
+    report = snapshot.backup(root, output, kind="aikey", expected_revision=revision)
+    assert report["external_references"] == ["/private/openai-api-key"]
+    assert report["files"] == len(contents(root))
+    destination = tmp_path / "restored"
+    result = snapshot.restore(output, destination, expected_sha256=report["sha256"],
+        expected_identity=report["identity"], expected_revision=report["revision"])
+    assert result["restored"] is True and result["activated"] is False
+    assert result["external_references"] == ["/private/openai-api-key"]
+    assert contents(destination) == contents(root)
+    assert "state/device.crt" in contents(destination)
+    assert not (destination / "openai-api-key").exists()
+    assert (destination / "state").is_dir()
